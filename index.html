@@ -369,18 +369,6 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
   </div>
 </div>
 
-<div id="reajuste-modal">
-  <div class="auth-card" style="border-top: 4px solid #eab308; max-width: 380px;">
-    <h3 style="color:var(--primary); margin-bottom:10px;">📈 Reajuste de Aluguel</h3>
-    <p style="font-size:0.85rem; color:#64748b; margin-bottom:20px;">O contrato está próximo do vencimento. O sistema irá extrair a taxa acumulada de 12 meses diretamente do Banco Central. Escolha o índice:</p>
-    <div style="display:flex; flex-direction:column; gap:10px;">
-        <button class="btn btn-gold" onclick="aplicarReajuste('IGPM')" id="btn-igpm">IGP-M (FGV)</button>
-        <button class="btn btn-gold" onclick="aplicarReajuste('IPCA')" id="btn-ipca">IPCA (IBGE)</button>
-        <button class="btn btn-dark" onclick="fecharReajuste()">Não corrigir agora</button>
-    </div>
-  </div>
-</div>
-
 <div id="relatorio-modal">
   <div class="auth-card" style="border-top: 4px solid #0284c7;">
     <h3 style="color:var(--primary); margin-bottom:10px;">📊 Mês Fechado!</h3>
@@ -688,7 +676,7 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
   let contratosDB = [];
   let selectedPdfFile = null;
   let contratosMarcados = new Set(); 
-  let reajusteAtualId = null;
+
   let isLoadingImoveis = false;
   let idContratoEdicao = null;
 
@@ -1453,25 +1441,121 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
     }
   }
 
-  async function getIndiceAcumulado(serie) {
-     try {
-         const res = await fetch(`https://api.bcb.gov.br/dados/serie/bcdata.sgs.${serie}/dados/ultimos/12?formato=json`);
-         const data = await res.json(); let mult = 1; data.forEach(item => { mult *= (1 + (parseFloat(item.valor) / 100)); }); return mult - 1;
-     } catch(e) { return null; }
+function registrosReajuste(c) {
+    return String(c.historico_reajuste || '').split('\n').filter(linha => linha.startsWith('IGPM_V1 '))
+        .map(linha => JSON.parse(linha.slice(8)));
+}
+
+function valorNaCompetencia(c, mes, campo) {
+    const posterior = registrosReajuste(c).find(registro => registro.vigencia > mes);
+    return posterior ? posterior.antes[campo] : c[campo];
+}
+
+
+  function mesDeslocado(mes, meses) {
+      const [ano, numero] = mes.split('-').map(Number);
+      return new Date(Date.UTC(ano, numero - 1 + meses, 1)).toISOString().slice(0, 7);
   }
-  function abrirModalReajuste(idReg) { reajusteAtualId = idReg; document.getElementById('reajuste-modal').style.display = 'flex'; document.getElementById('btn-igpm').innerText = 'IGP-M (FGV)'; document.getElementById('btn-ipca').innerText = 'IPCA (IBGE)'; }
-  function fecharReajuste() { document.getElementById('reajuste-modal').style.display = 'none'; reajusteAtualId = null; }
-  async function aplicarReajuste(tipo) {
-     if(!reajusteAtualId) return; const btn = document.getElementById(tipo === 'IGPM' ? 'btn-igpm' : 'btn-ipca'); btn.innerText = 'Calculando... aguarde';
-     const serie = tipo === 'IGPM' ? 189 : 433; const acc = await getIndiceAcumulado(serie);
-     if (acc === null) { alert('Falha ao obter índice do BC. Tente mais tarde.'); btn.innerText = tipo === 'IGPM' ? 'IGP-M (FGV)' : 'IPCA (IBGE)'; return; }
-     const idx = contratosDB.findIndex(x => (x.id || x._tempId) == reajusteAtualId); const c = contratosDB[idx];
-     const alugBase = parseMoedaToFloat(c.aluguel_base); const novoVal = alugBase * (1 + acc);
-     if(confirm(`Índice ${tipo}: ${(acc*100).toFixed(2)}%\nValor Atual: ${fmtMoeda(alugBase)}\nNOVO VALOR: ${fmtMoeda(novoVal)}\nConfirmar reajuste?`)) { 
-         const hist = `${c.historico_reajuste || ''}\n[${new Date().toLocaleDateString('pt-BR')}] ${tipo}: +${(acc*100).toFixed(2)}% -> R$ ${fmtMoeda(novoVal)}`.trim();
-         await updateDbLinear(idx, 'aluguel_base', novoVal); await updateDbLinear(idx, 'reajuste_aplicado', 'SIM'); await updateDbLinear(idx, 'historico_reajuste', hist);
-         alert('✅ Reajuste aplicado!'); fecharReajuste(); 
-     } else { btn.innerText = tipo === 'IGPM' ? 'IGP-M (FGV)' : 'IPCA (IBGE)'; }
+
+  function cicloReajuste(c) {
+      const hoje = new Intl.DateTimeFormat('sv-SE',{timeZone:'America/Sao_Paulo'}).format(new Date());
+      const inicio = c.data_inicio;
+      if (!c.id || c.ativo !== 'SIM' || !/^\d{4}-\d{2}-\d{2}$/.test(inicio || '') || (c.data_fim && c.data_fim < hoje)) return null;
+      let ano = Number(hoje.slice(0,4));
+      const aniversario = ano => {
+          const mes = Number(inicio.slice(5,7));
+          const dia = Math.min(Number(inicio.slice(8)), new Date(Date.UTC(ano,mes,0)).getUTCDate());
+          return ano + inicio.slice(4,8) + String(dia).padStart(2,'0');
+      };
+      if (aniversario(ano) > hoje) ano--;
+      if (ano <= Number(inicio.slice(0,4))) return null;
+      const data = aniversario(ano);
+      const registros = registrosReajuste(c);
+      if (registros.some(r => r.aniversario >= data)) return null;
+      return {data, hoje, registros};
+  }
+
+  const reajustesEmCurso = new Set();
+  async function revisarReajuste(id) {
+      if (reajustesEmCurso.has(id)) return;
+      const contrato = contratosDB.find(contrato => contrato.id === id);
+      if (!contrato) return;
+      const c = {...contrato};
+      reajustesEmCurso.add(id);
+      try {
+          const ciclo = cicloReajuste(c);
+          if (!ciclo) return;
+          if (!ciclo.registros.length && (c.reajuste_aplicado === 'SIM' || c.historico_reajuste?.trim())) {
+              throw Error('Este contrato tem histórico de reajuste anterior. Confira a competência já aplicada antes de iniciar o controle anual.');
+          }
+          const mesAniversario = ciclo.data.slice(0,7);
+          const inicio = mesDeslocado(mesAniversario,-12), fim = mesDeslocado(mesAniversario,-1);
+          const dataBC = mes => '01/'+mes.slice(5)+'/'+mes.slice(0,4);
+          const resposta = await fetch('https://api.bcb.gov.br/dados/serie/bcdata.sgs.189/dados?formato=json&dataInicial='+dataBC(inicio)+'&dataFinal='+dataBC(fim),{signal:AbortSignal.timeout(12000)});
+          if (!resposta.ok) throw Error('O Banco Central não retornou o IGP-M. Tente novamente mais tarde.');
+          const indices = await resposta.json();
+          const porMes = new Map(Array.isArray(indices) ? indices.map(({data,valor})=>[data.slice(6)+'-'+data.slice(3,5),String(valor).trim()]) : []);
+          let fator = 1;
+          for (let i=0;i<12;i++) {
+              const valor = porMes.get(mesDeslocado(inicio,i));
+              if (!/^-?\d+(\.\d+)?$/.test(valor || '') || Number(valor)<=-100) throw Error('A série ainda não contém os 12 índices mensais do período.');
+              fator *= 1 + Number(valor)/100;
+          }
+          const cobrancas = JSON.parse(c.status_cobranca || '{}');
+          const repasses = JSON.parse(c.status_repasse || '{}');
+          const lancamentos = JSON.parse(c.lancamentos_mensais || '{}');
+          let vigencia = ciclo.hoje.slice(0,7);
+          if (vigencia === mesAniversario && ciclo.data.slice(8) !== '01') vigencia = mesDeslocado(vigencia,1);
+          for (const chave of [...Object.keys(cobrancas),...Object.keys(repasses)]) {
+              const mes = chave.match(/^\d{4}-(0[1-9]|1[0-2])(?=_|$)/)?.[0];
+              if (mes && mes >= vigencia && (cobrancas[chave] || repasses[chave])) vigencia = mesDeslocado(mes,1);
+          }
+          const anterior = ciclo.registros.at(-1);
+          if (anterior && vigencia <= anterior.vigencia) throw Error('A competência do reajuste anterior precisa começar antes do próximo reajuste.');
+          if (c.data_fim && vigencia+'-01' > c.data_fim) throw Error('Não há competência disponível para o reajuste dentro da vigência deste contrato.');
+          const campos = ['aluguel_base','taxa_adm_fixa'];
+          const antes = Object.fromEntries(campos.map(k=>[k,Number(c[k] ?? 0)]));
+          if (!(antes.aluguel_base>0) || Object.values(antes).some(v=>!Number.isFinite(v)||v<0)) throw Error('Confira os valores do contrato.');
+          const novos = Object.fromEntries(campos.map(k=>[k,Math.round((antes[k]*fator+Number.EPSILON)*100)/100]));
+          const indice = ((fator-1)*100).toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:4})+'%';
+          const linhas = [
+              c.endereco || c.inquilino || 'Contrato',
+              'Aniversário: '+micData(ciclo.data),
+              'IGP-M de '+formatarMesAno(inicio)+' a '+formatarMesAno(fim)+': '+indice,
+              'Aluguel: '+fmtMoeda(antes.aluguel_base)+' → '+fmtMoeda(novos.aluguel_base),
+              'Administração fixa: '+fmtMoeda(antes.taxa_adm_fixa)+' → '+fmtMoeda(novos.taxa_adm_fixa),
+              'Novos valores a partir de '+formatarMesAno(vigencia)+'.'
+          ];
+          if (Object.entries(lancamentos).some(([mes,l])=>mes >= vigencia && /^\d{4}-\d{2}$/.test(mes) && l?.aluguel_mes !== undefined)) linhas.push('Valores de aluguel lançados manualmente por mês têm prioridade. Confira a aba Taxas Condominiais.');
+          if (!confirm(linhas.join('\n')+'\n\nConfirmar reajuste deste aniversário?')) return;
+          const registro = {aniversario:ciclo.data,vigencia,inicio,fim,indice,antes,novos,aplicadoEm:ciclo.hoje};
+          const filtro = new URLSearchParams({id:'eq.'+id,select:'id'});
+          for (const campo of [...campos,'data_inicio','data_fim','ativo','historico_reajuste','reajuste_aplicado','status_cobranca','status_repasse','lancamentos_mensais']) {
+              filtro.set(campo,c[campo]==null?'is.null':'eq.'+c[campo]);
+          }
+          const historico = [c.historico_reajuste,'IGPM_V1 '+JSON.stringify(registro)].filter(Boolean).join('\n');
+          const gravacao = await supabaseFetchWithRefresh('/rest/v1/locacoes?'+filtro,{method:'PATCH',
+              headers:{'Content-Type':'application/json',Prefer:'return=representation'},
+              body:JSON.stringify({...novos,reajuste_aplicado:'SIM',historico_reajuste:historico})});
+          if (!gravacao.ok || (await gravacao.json()).length!==1) throw Error('O banco não confirmou o reajuste. Confira o cadastro atualizado antes de tentar novamente.');
+          await carregarImoveis();
+          alert('Reajuste registrado para '+formatarMesAno(vigencia)+'.');
+      } catch (erro) {
+          alert(erro.message);
+          await carregarImoveis();
+      } finally {
+          reajustesEmCurso.delete(id);
+      }
+  }
+
+  function exibirHistoricoReajuste(c) {
+      return String(c.historico_reajuste || '').split('\n').map(linha=>{
+          if (!linha.startsWith('IGPM_V1 ')) return linha;
+          const r = JSON.parse(linha.slice(8));
+          return micData(r.aniversario)+' · IGP-M '+r.indice+' · Vigência '+formatarMesAno(r.vigencia)+
+              ' · Aluguel '+fmtMoeda(r.antes.aluguel_base)+' → '+fmtMoeda(r.novos.aluguel_base)+
+              ' · Administração '+fmtMoeda(r.antes.taxa_adm_fixa)+' → '+fmtMoeda(r.novos.taxa_adm_fixa);
+      }).join('\n');
   }
 
   function toggleMarcarTodos(isChecked) {
@@ -1734,7 +1818,7 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
     document.querySelectorAll('[data-mic-filter]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.micFilter===micFiltro)));
     tbody.innerHTML=exibidos.map(c=>{
       const i=contratosDB.indexOf(c), id=String(c.id||c._tempId);
-      return `<tr><td><input type="checkbox" class="checkbox-marcar" data-mic-select="${i}" aria-label="Marcar ${micEsc(c.endereco||c.inquilino)}" ${contratosMarcados.has(id)?'checked':''}></td><td><strong class="mic-property">${micEsc(c.endereco||'Endereço não informado')}</strong><span class="mic-person">${micEsc(c.inquilino||'Inquilino não informado')}</span><span class="mic-muted">Locador: ${micEsc(c.proprietario||'Não informado')}</span></td><td><span class="mic-money">${micMoeda(c.aluguel_base)}</span><span class="mic-muted">Adm. ${micMoeda(c.taxa_adm_fixa)}</span></td><td>${micData(c.data_fim)}<span class="mic-muted">Início ${micData(c.data_inicio)}</span>${micVigencia(c)}</td><td><select data-mic-consumo="${i}" aria-label="Transferência das contas de consumo de ${micEsc(c.inquilino)}" ${consumoSalvando.has(id)?'disabled':''}><option value="SIM" ${c.transf_contas_consumo===true?'selected':''}>SIM</option><option value="NAO" ${c.transf_contas_consumo!==true?'selected':''}>NÃO</option></select><span class="mic-muted">${c.transf_contas_consumo===true?'Regularizado':'Pendente'}</span></td><td><select data-mic-status="${i}" aria-label="Status do contrato de ${micEsc(c.inquilino)}"><option value="SIM" ${c.ativo==='SIM'?'selected':''}>Ativo</option><option value="NÃO" ${c.ativo!=='SIM'?'selected':''}>Inativo</option></select></td><td><button class="mic-details" data-mic-action="pdf" data-mic-index="${i}">Ver PDF ↗</button></td><td><button class="mic-details" data-mic-action="ficha" data-mic-index="${i}">Detalhes ↗</button></td></tr>`;
+      return `<tr><td><input type="checkbox" class="checkbox-marcar" data-mic-select="${i}" aria-label="Marcar ${micEsc(c.endereco||c.inquilino)}" ${contratosMarcados.has(id)?'checked':''}></td><td><strong class="mic-property">${micEsc(c.endereco||'Endereço não informado')}</strong><span class="mic-person">${micEsc(c.inquilino||'Inquilino não informado')}</span><span class="mic-muted">Locador: ${micEsc(c.proprietario||'Não informado')}</span></td><td><span class="mic-money">${micMoeda(c.aluguel_base)}</span><span class="mic-muted">Adm. ${micMoeda(c.taxa_adm_fixa)}</span></td><td>${micData(c.data_fim)}<span class="mic-muted">Início ${micData(c.data_inicio)}</span>${micVigencia(c)}${cicloReajuste(c) ? `<button type="button" class="mic-details" onclick="revisarReajuste(${Number(c.id)})">Reajuste anual pendente</button>` : ""}</td><td><select data-mic-consumo="${i}" aria-label="Transferência das contas de consumo de ${micEsc(c.inquilino)}" ${consumoSalvando.has(id)?'disabled':''}><option value="SIM" ${c.transf_contas_consumo===true?'selected':''}>SIM</option><option value="NAO" ${c.transf_contas_consumo!==true?'selected':''}>NÃO</option></select><span class="mic-muted">${c.transf_contas_consumo===true?'Regularizado':'Pendente'}</span></td><td><select data-mic-status="${i}" aria-label="Status do contrato de ${micEsc(c.inquilino)}"><option value="SIM" ${c.ativo==='SIM'?'selected':''}>Ativo</option><option value="NÃO" ${c.ativo!=='SIM'?'selected':''}>Inativo</option></select></td><td><button class="mic-details" data-mic-action="pdf" data-mic-index="${i}">Ver PDF ↗</button></td><td><button class="mic-details" data-mic-action="ficha" data-mic-index="${i}">Detalhes ↗</button></td></tr>`;
     }).join('')||'<tr><td colspan="8" style="padding:30px;text-align:center;">Nenhum imóvel encontrado.</td></tr>';
     if(micFichaId!==null)micRenderFicha();
   }
@@ -1754,7 +1838,7 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
     document.getElementById('mic-ficha-titulo').textContent=c.endereco||'Ficha do contrato';
     document.querySelectorAll('[data-mic-aba]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.micAba===micFichaAba)));
     let conteudo='';
-    if(micFichaAba==='contrato')conteudo=`${micVigencia(c)}<div class="mic-values"><div><small>Aluguel base</small><strong>${micMoeda(c.aluguel_base)}</strong></div><div><small>Administração fixa</small><strong>${micMoeda(c.taxa_adm_fixa)}</strong></div></div><div class="mic-data">${campo('Início da locação',micData(c.data_inicio))}${campo('Término previsto',micData(c.data_fim))}${campo('Condomínio contratado',micMoeda(c.condominio_base))}${campo('Reajuste aplicado',c.reajuste_aplicado==='SIM'?'SIM':'NÃO')}</div><div class="mic-section"><h3>Responsáveis</h3><div class="mic-data">${campo('Inquilino',c.inquilino)}${campo('Proprietário',c.proprietario)}</div></div><div class="mic-note"><strong>Transferência das contas: ${c.transf_contas_consumo===true?'SIM':'NÃO'}</strong><br>${c.transf_contas_consumo===true?'Comprovantes registrados.':'Comprovantes de alteração da titularidade pendentes.'}</div>${c.historico_reajuste?'<div class="mic-section"><h3>Histórico de reajuste</h3><div class="mic-history">'+micEsc(c.historico_reajuste)+'</div></div>':''}`;
+    if(micFichaAba==='contrato')conteudo=`${micVigencia(c)}<div class="mic-values"><div><small>Aluguel base</small><strong>${micMoeda(c.aluguel_base)}</strong></div><div><small>Administração fixa</small><strong>${micMoeda(c.taxa_adm_fixa)}</strong></div></div><div class="mic-data">${campo('Início da locação',micData(c.data_inicio))}${campo('Término previsto',micData(c.data_fim))}${campo('Condomínio contratado',micMoeda(c.condominio_base))}${campo('Reajuste aplicado',c.reajuste_aplicado==='SIM'?'SIM':'NÃO')}</div><div class="mic-section"><h3>Responsáveis</h3><div class="mic-data">${campo('Inquilino',c.inquilino)}${campo('Proprietário',c.proprietario)}</div></div><div class="mic-note"><strong>Transferência das contas: ${c.transf_contas_consumo===true?'SIM':'NÃO'}</strong><br>${c.transf_contas_consumo===true?'Comprovantes registrados.':'Comprovantes de alteração da titularidade pendentes.'}</div>${c.historico_reajuste?'<div class="mic-section"><h3>Histórico de reajuste</h3><div class="mic-history">'+micEsc(exibirHistoricoReajuste(c))+'</div></div>':''}`;
     if(micFichaAba==='pessoas')conteudo=`<div class="mic-data">${campo('Inquilino',c.inquilino)}${campo('CPF do inquilino',c.cpf_inquilino)}${campo('Telefone do inquilino',c.telefone_inquilino)}${campo('E-mail do inquilino',c.email_inquilino)}${campo('Proprietário',c.proprietario)}${campo('Telefone do proprietário',c.telefone_proprietario)}</div><div class="mic-section"><h3>Dados cadastrados para repasse</h3><div class="mic-data">${campo('Titular',c.titular_pix||c.proprietario)}${campo('Forma',String(c.pix_proprietario||'').startsWith('TED|')?'Conta bancária (TED)':'PIX')}${campo('Chave / dados bancários',String(c.pix_proprietario||'').replace(/\|/g,' · '))}${campo('Condomínio',c.regra_condominio==='N'?'Pagamento ao condomínio':'Repassado ao proprietário')}${campo('Seguro',c.regra_seguro==='N'?'Pagamento pela M&IC':'Repassado ao proprietário')}${campo('PIX do condomínio',c.pix_condominio)}</div></div><div class="mic-buttons"><button class="mic-button" data-mic-action="cpf" data-mic-index="${i}">Editar CPF</button><button class="mic-button" data-mic-action="pix" data-mic-index="${i}">Editar dados de pagamento</button></div>`;
     if(micFichaAba==='documento')conteudo=`<div class="mic-document"><span class="mic-eyebrow">M&amp;IC Corretores</span><h3 style="margin-top:20px">Contrato de locação</h3><p>${micEsc(c.inquilino||'')}</p></div><button class="mic-button mic-primary" data-mic-action="pdf" data-mic-index="${i}">Abrir contrato PDF ↗</button>`;
     document.getElementById('mic-ficha-conteudo').innerHTML=conteudo;
@@ -1986,7 +2070,7 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
 
       let alugMes = lMes.aluguel_mes !== undefined 
           ? lMes.aluguel_mes 
-          : ((isMesDeEntrada || (String(alugProp).toLowerCase() !== 'não' && String(alugProp).toLowerCase() !== 'nao' && alugProp !== '')) ? 'Não' : formatadorStr(c.aluguel_base));
+          : ((isMesDeEntrada || (String(alugProp).toLowerCase() !== 'não' && String(alugProp).toLowerCase() !== 'nao' && alugProp !== '')) ? 'Não' : formatadorStr(valorNaCompetencia(c,mesRef,'aluguel_base')));
       let condMes = lMes.cond_mes !== undefined ? lMes.cond_mes : '';
       
       let iptu = lMes.iptu !== undefined ? lMes.iptu : ''; let bombeiro = lMes.bombeiro !== undefined ? lMes.bombeiro : '';
@@ -2229,7 +2313,7 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
                   vencimento: dataVenc, 
                   descricao: [`Aluguel M&IC - ${mesRef} - ${c.endereco}`,vMes.desc_outras].filter(Boolean).join('\n'), 
                   externalReference: `${c.id || c._tempId}||${mesRef}`,
-                  linhasRecibo, reciboBase64: imagemBase64
+                  linhasRecibo, reciboBase64: imagemBase64, historicoReajuste: c.historico_reajuste ?? null
               })
           });
           const data = await response.json();
@@ -2684,7 +2768,7 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
                 return partes;
             }
 
-            const partes = distribuir(lMes, {taxaAdm:c.taxa_adm_fixa,regraSeguro:c.regra_seguro,
+            const partes = distribuir(lMes, {taxaAdm:valorNaCompetencia(c,mesRef,'taxa_adm_fixa'),regraSeguro:c.regra_seguro,
                 regraCondominio:c.regra_condominio}, Math.round(totalReceitas*100),lMes.reemissao?.previa);
       return partes.map(n=>n/100);
   }
@@ -2718,7 +2802,7 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
       let seg = parseMoedaToFloat(v.seguro);
       let out = parseMoedaToFloat(v.outras_taxas);
       let desc = parseMoedaToFloat(v.desconto);
-      let vTaxaAdm = parseMoedaToFloat(c.taxa_adm_fixa); 
+      let vTaxaAdm = parseMoedaToFloat(valorNaCompetencia(c,mesRef,'taxa_adm_fixa')); 
       
       let repassaCond = c.regra_condominio !== 'N'; 
       let repassaSeguro = c.regra_seguro !== 'N';
@@ -2888,9 +2972,9 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
           if (c.regra_seguro !== 'N') item('Seguro',numero(v.seguro));
           item('Outras taxas',numero(v.outras_taxas));
           item('Desconto',-numero(v.desconto));
-          item('Taxa de administração',-numero(c.taxa_adm_fixa));
+          item('Taxa de administração',-numero(valorNaCompetencia(c,mesRef,'taxa_adm_fixa')));
       } else if (tipo === 'mic') {
-          item('Taxa de administração',numero(c.taxa_adm_fixa));
+          item('Taxa de administração',numero(valorNaCompetencia(c,mesRef,'taxa_adm_fixa')));
           if (c.regra_seguro === 'N') item('Seguro',numero(v.seguro));
       } else {
           item('Condomínio proporcional',numero(v.condProp)); item('Condomínio',numero(v.condMes));
@@ -2943,7 +3027,7 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
           let seg = parseMoedaToFloat(v.seguro);
           let out = parseMoedaToFloat(v.outras_taxas);
           let desc = parseMoedaToFloat(v.desconto);
-          let vTaxaAdm = parseMoedaToFloat(c.taxa_adm_fixa);
+          let vTaxaAdm = parseMoedaToFloat(valorNaCompetencia(c,mesRef,'taxa_adm_fixa'));
 
           let repassaCond = c.regra_condominio !== 'N'; 
           let repassaSeguro = c.regra_seguro !== 'N';
@@ -3122,7 +3206,7 @@ let badgeRep = `
           let seg = parseMoedaToFloat(v.seguro);
           let out = parseMoedaToFloat(v.outras_taxas);
           let desc = parseMoedaToFloat(v.desconto);
-          let vTaxaAdm = parseMoedaToFloat(c.taxa_adm_fixa);
+          let vTaxaAdm = parseMoedaToFloat(valorNaCompetencia(c,mesRef,'taxa_adm_fixa'));
 
           let repassaCond = c.regra_condominio !== 'N'; let repassaSeguro = c.regra_seguro !== 'N';
           let baseTotal = pAlug + pCond + mAlug + mCond + iptu + bomb + seg + out - desc;
