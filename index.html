@@ -2849,12 +2849,34 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
   }
 
   // NOVA FUNÇÃO GERENCIAL REFORMULADA COM AUDITORIA INDIVIDUAL E LOGS DE ERRO
+  function celularPixCondominio(chave) {
+      const texto = String(chave || '').trim();
+      if (!/^[+\d\s().-]+$/.test(texto)) return '';
+      let digitos = texto.replace(/\D/g,'');
+      const internacional = digitos.length === 13 && digitos.startsWith('55');
+      if (texto.startsWith('+') && !internacional) return '';
+      if (internacional) digitos = digitos.slice(2);
+      if (!/^[1-9][0-9]9[0-9]{8}$/.test(digitos)) return '';
+      // Onze dígitos também podem ser CPF: não direcionar mensagens para um documento.
+      if (!internacional) {
+          const cpfValido = !/^(\d)\1{10}$/.test(digitos) && [9,10].every(tamanho => {
+              let soma = 0;
+              for (let i=0;i<tamanho;i++) soma += Number(digitos[i])*(tamanho+1-i);
+              const resto = (soma*10)%11;
+              return (resto===10?0:resto) === Number(digitos[tamanho]);
+          });
+          if (cpfValido) return '';
+      }
+      return '55'+digitos;
+  }
+
   function botaoWhatsAppRecebedor(c, mesRef, tipo, valor) {
       let estado = {}; try { estado = JSON.parse(c.status_repasse || '{}'); } catch (_) {}
       const pago = estado[mesRef+'_'+tipo] === 'pago' ||
           (estado[mesRef+'_'+tipo] == null && estado[mesRef] === 'recebida');
-      const estilo = 'display:inline-flex;align-items:center;justify-content:center;min-height:36px;padding:5px 9px;border:0;border-radius:6px;font-size:11px;font-weight:700;white-space:nowrap;text-decoration:none;';
-      if (!pago || !(valor > 0)) return '<button type="button" disabled title="Disponível após a confirmação deste repasse" style="'+estilo+'background:#e2e8f0;color:#64748b;">WhatsApp</button>';
+      const estilo = 'display:inline-flex;vertical-align:middle;align-items:center;justify-content:center;width:24px;height:24px;min-height:0;flex:0 0 24px;padding:2px;border:0;border-radius:4px;text-decoration:none;background:transparent;'
+      const iconeWhatsApp = '<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 11.7a8.5 8.5 0 0 1-12.6 7.5L3 20.5l1.3-4.8A8.5 8.5 0 1 1 20.5 11.7Z"/><path d="m8.1 7.2 1.3-.3 1.1 2.4-1 1.1c.7 1.6 1.9 2.8 3.5 3.5l1.1-1 2.4 1.1-.3 1.3c-.2 1-1.2 1.6-2.2 1.3-3.8-1-6.8-4-7.8-7.8-.3-1 .3-2 1.9-1.6Z"/></svg>';
+      if (!pago || !(valor > 0)) return '<button type="button" disabled aria-label="WhatsApp indisponível: repasse pendente" title="Disponível após a confirmação deste repasse" style="'+estilo+'color:#94a3b8;cursor:not-allowed;">'+iconeWhatsApp+'</button>';
       const v = getVariaveisMes(c,mesRef), numero = parseMoedaToFloat;
       const linhas = [];
       const item = (nome,quantia) => { if (quantia) linhas.push([nome,quantia]); };
@@ -2888,11 +2910,11 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
       mensagem.push('','*Demonstrativo*',...detalhes,'','💰 *TOTAL '+(tipo==='cond'?'TRANSFERIDO':'REPASSADO')+': '+fmtMoeda(valor)+'*','✅ *Transferência concluída no Asaas.*');
       if (tipo!=='mic') mensagem.push('','Em caso de dúvida, fale conosco por aqui.');
       mensagem.push('*M&IC Corretores de Imóveis*');
-      let telefone = tipo==='prop' ? String(c.telefone_proprietario || '').replace(/\D/g,'') : '';
+      let telefone = tipo==='prop' ? String(c.telefone_proprietario || '').replace(/\D/g,'') : tipo==='cond' ? celularPixCondominio(c.pix_condominio) : '';
       if (telefone.length===10 || telefone.length===11) telefone='55'+telefone;
       if (!/^55\d{10,11}$/.test(telefone)) telefone='';
       const url = 'https://api.whatsapp.com/send?'+(telefone?'phone='+telefone+'&':'')+'text='+encodeURIComponent(mensagem.join('\n'));
-      return '<a target="_blank" rel="noopener noreferrer" title="'+(telefone?'Abrir mensagem para o proprietário':'Escolher destinatário no WhatsApp')+'" href="'+url+'" style="'+estilo+'background:#15803d;color:#fff;">📲 WhatsApp</a>';
+      return '<a aria-label="Enviar mensagem de repasse pelo WhatsApp" target="_blank" rel="noopener noreferrer" title="'+(telefone?'Abrir mensagem para o recebedor':'Escolher destinatário no WhatsApp')+'" href="'+url+'" style="'+estilo+'color:#15803d;">'+iconeWhatsApp+'</a>';
   }
 
   function renderizarGerencial() {
@@ -2983,9 +3005,9 @@ let badgeRep = `
     ${iconeRep} ${repGeralStatus}
 </div>
 <div style="text-align: left; font-size: 0.7rem; line-height: 1.4; color: #475569; background: #f8fafc; padding: 4px; border: 1px solid #e2e8f0; border-radius: 4px;">
-    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:4px 0;"><span style="flex:1;">${stPropIcon} Proprietário:</span> <strong>${fmtMoeda(valProprietario)}</strong> ${botaoWhatsAppRecebedor(c,mesRef,'prop',valProprietario)}</div>
-    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:4px 0;"><span style="flex:1;">${stMicIcon} M&IC (Taxa+Seg):</span> <strong>${fmtMoeda(valMIC)}</strong> ${botaoWhatsAppRecebedor(c,mesRef,'mic',valMIC)}</div>
-    ${valCondominioPix > 0 ? `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:4px 0;"><span style="flex:1;">${stCondIcon} Síndico/Cond.:</span> <strong>${fmtMoeda(valCondominioPix)}</strong> ${botaoWhatsAppRecebedor(c,mesRef,'cond',valCondominioPix)}</div>` : ''}
+    <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin:0;"><span style="flex:1;">${stPropIcon} Proprietário:</span> <strong>${fmtMoeda(valProprietario)}</strong> ${botaoWhatsAppRecebedor(c,mesRef,'prop',valProprietario)}</div>
+    <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin:0;"><span style="flex:1;">${stMicIcon} M&IC (Taxa+Seg):</span> <strong>${fmtMoeda(valMIC)}</strong> ${botaoWhatsAppRecebedor(c,mesRef,'mic',valMIC)}</div>
+    ${valCondominioPix > 0 ? `<div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin:0;"><span style="flex:1;">${stCondIcon} Síndico/Cond.:</span> <strong>${fmtMoeda(valCondominioPix)}</strong> ${botaoWhatsAppRecebedor(c,mesRef,'cond',valCondominioPix)}</div>` : ''}
 </div>
 `;
 
