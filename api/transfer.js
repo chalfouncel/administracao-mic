@@ -1,3 +1,14 @@
+function registrosReajuste(c) {
+    return String(c.historico_reajuste || '').split('\n').filter(linha => linha.startsWith('IGPM_V1 '))
+        .map(linha => JSON.parse(linha.slice(8)));
+}
+
+function valorNaCompetencia(c, mes, campo) {
+    const posterior = registrosReajuste(c).find(registro => registro.vigencia > mes);
+    return posterior ? posterior.antes[campo] : c[campo];
+}
+
+
 export default async function handler(req, res) {
     if (req.method !== 'POST') return res.status(405).json({ error: "Método não permitido" });
 
@@ -56,14 +67,14 @@ export default async function handler(req, res) {
         let vCondProp = pM(lMes.cond_prop);
         let vAlugMes = lMes.aluguel_mes !== undefined 
             ? pM(lMes.aluguel_mes) 
-            : ((isMesDeEntrada || isPropActive) ? 0 : pM(c.aluguel_base));
+            : ((isMesDeEntrada || isPropActive) ? 0 : pM(valorNaCompetencia(c,mesRef,'aluguel_base')));
         let vCondMes = lMes.cond_mes !== undefined ? pM(lMes.cond_mes) : 0;
         let vIptu = pM(lMes.iptu);
         let vBombeiro = pM(lMes.bombeiro);
         let vSeguro = pM(lMes.seguro);
         let vOutras = pM(lMes.outras_taxas);
         let vDesconto = pM(lMes.desconto);
-        let vTaxaAdm = pM(c.taxa_adm_fixa);
+        let vTaxaAdm = pM(valorNaCompetencia(c,mesRef,'taxa_adm_fixa'));
         
         let repassaCond = c.regra_condominio !== 'N'; 
         let repassaSeguro = c.regra_seguro !== 'N';
@@ -121,7 +132,7 @@ export default async function handler(req, res) {
                 return partes;
             }
 
-            const partes = distribuir(lMes, {taxaAdm:c.taxa_adm_fixa,regraSeguro:c.regra_seguro,
+            const partes = distribuir(lMes, {taxaAdm:valorNaCompetencia(c,mesRef,'taxa_adm_fixa'),regraSeguro:c.regra_seguro,
                 regraCondominio:c.regra_condominio}, Math.round(totalReceitas*100),lMes.reemissao?.previa);
             [valProprietario,valMIC,valCondominioPix] = partes.map(v=>v/100);
             if ((valProprietario>0 && !c.pix_proprietario) || (valCondominioPix>0 && !c.pix_condominio))
@@ -260,7 +271,7 @@ export default async function handler(req, res) {
         let esperado = c.status_repasse;
         async function gravar() {
             const filtro = v => v == null ? 'is.null' : 'eq.'+v;
-            const q = new URLSearchParams({id:'eq.'+idReg,status_repasse:filtro(esperado),status_cobranca:filtro(c.status_cobranca),lancamentos_mensais:filtro(c.lancamentos_mensais),select:'id'});
+            const q = new URLSearchParams({id:'eq.'+idReg,status_repasse:filtro(esperado),status_cobranca:filtro(c.status_cobranca),lancamentos_mensais:filtro(c.lancamentos_mensais),historico_reajuste:filtro(c.historico_reajuste),select:'id'});
             const valor = JSON.stringify(statusRepasse);
             const r = await fetch(SUPABASE_URL+'/rest/v1/locacoes?'+q,{method:'PATCH',
                 headers:{apikey:SUPABASE_KEY,Authorization:'Bearer '+SUPABASE_KEY,'Content-Type':'application/json',Prefer:'return=representation'},
