@@ -1,3 +1,14 @@
+function registrosReajuste(c) {
+    return String(c.historico_reajuste || '').split('\n').filter(linha => linha.startsWith('IGPM_V1 '))
+        .map(linha => JSON.parse(linha.slice(8)));
+}
+
+function valorNaCompetencia(c, mes, campo) {
+    const posterior = registrosReajuste(c).find(registro => registro.vigencia > mes);
+    return posterior ? posterior.antes[campo] : c[campo];
+}
+
+
 export default async function handler(req, res) {
     // 1. Trava de segurança da Origem
     const origin = req.headers.origin || req.headers.referer || '';
@@ -328,7 +339,7 @@ async function revisarFatura(req,res,user) {
         const ah={access_token:process.env.ASAAS_API_KEY,'Content-Type':'application/json'};
         const ref=id+'||'+mes;
         const tabela=db+'/rest/v1/locacoes';
-        const [row]=await chamar(tabela+'?id=eq.'+id+'&select=email_inquilino,inquilino,user_email,status_cobranca,lancamentos_mensais,aluguel_base,taxa_adm_fixa,regra_condominio,regra_seguro',{headers});
+        const [row]=await chamar(tabela+'?id=eq.'+id+'&select=email_inquilino,inquilino,user_email,status_cobranca,lancamentos_mensais,aluguel_base,taxa_adm_fixa,historico_reajuste,regra_condominio,regra_seguro',{headers});
         exigir(row,'Locação não encontrada.');
         exigir(user.email.toLowerCase()===row.user_email?.toLowerCase(),'Operação restrita ao responsável pelo cadastro.',403);
         const st=objeto(row.status_cobranca), meses=objeto(row.lancamentos_mensais);
@@ -394,7 +405,7 @@ async function revisarFatura(req,res,user) {
             destino.outras_taxas=((centavos(destino.outras_taxas)+previa.transporteCentavos)/100).toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2});
             destino.desc_outras=[destino.desc_outras,previa.descricao].filter(Boolean).join('\n');
             destino.transporte_recebido={origem:mes,faturaId:p.id,totalCentavos:previa.transporteCentavos,
-                previa,composicaoOrigem:registro,aluguelBase:row.aluguel_base,taxaAdm:row.taxa_adm_fixa,
+                previa,composicaoOrigem:registro,aluguelBase:valorNaCompetencia(row,mes,'aluguel_base'),taxaAdm:valorNaCompetencia(row,mes,'taxa_adm_fixa'),
                 regraCondominio:row.regra_condominio,regraSeguro:row.regra_seguro};
             st[mes]='transportada';
         } else {
