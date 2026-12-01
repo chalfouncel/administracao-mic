@@ -29,7 +29,7 @@ export default async function handler(req, res) {
             return res.status(403).json({error:'Conclua a autenticação em duas etapas.'});
         const tabela = SUPABASE_URL+'/rest/v1/locacoes';
         const headers={apikey:SUPABASE_KEY,Authorization:'Bearer '+SUPABASE_KEY,'Content-Type':'application/json',Prefer:'return=representation'};
-        const leitura=await fetch(tabela+'?id=eq.'+id+'&select=id,user_email,status_cobranca',{headers});
+        const leitura=await fetch(tabela+'?id=eq.'+id+'&select=id,user_email,status_cobranca,historico_reajuste',{headers});
         if (!leitura.ok) throw Error('Falha ao ler locação.');
         const [c]=await leitura.json();
         if (!c) return res.status(404).json({error:'Locação não encontrada.'});
@@ -73,9 +73,12 @@ export default async function handler(req, res) {
             return res.status(200).json({valor:valorEmitido,vencimento:f.dueDate,link,
                 descricao:['Dados da fatura oficial Asaas. Detalhamento original indisponível.',f.description].filter(Boolean).join('\n')});
         }
+        if (String(c.historico_reajuste || '').split('\n').some(linha=>linha.startsWith('IGPM_V1 ')) &&
+            req.body.historicoReajuste !== c.historico_reajuste)
+            return res.status(409).json({error:'Os valores foram reajustados. Atualize a página antes de emitir.'});
         let esperado=c.status_cobranca;
         async function gravar(){
-            const q=new URLSearchParams({id:'eq.'+id,user_email:'eq.'+c.user_email,status_cobranca:esperado==null?'is.null':'eq.'+esperado,select:'id'});
+            const q=new URLSearchParams({id:'eq.'+id,user_email:'eq.'+c.user_email,status_cobranca:esperado==null?'is.null':'eq.'+esperado,historico_reajuste:c.historico_reajuste==null?'is.null':'eq.'+c.historico_reajuste,select:'id'});
             const novo=JSON.stringify(estado);
             const r=await fetch(tabela+'?'+q,{method:'PATCH',headers,body:JSON.stringify({status_cobranca:novo})});
             if (!r.ok || (await r.json()).length!==1) throw Error('Outra operação alterou a cobrança. Atualize o painel e confira.');
