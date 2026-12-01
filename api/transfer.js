@@ -282,6 +282,7 @@ export default async function handler(req, res) {
             const balRes = await fetch('https://api.asaas.com/v3/finance/balance', {
                 headers: { 'access_token': ASAAS_KEY }
             });
+            if (!balRes.ok) throw Error('Não foi possível conferir o saldo. Nenhuma nova ordem foi enviada nesta consulta.');
             if (balRes.ok) {
                 const balData = await balRes.json();
                 const saldoConta = typeof balData.balance === 'number' ? balData.balance : 0;
@@ -324,7 +325,8 @@ export default async function handler(req, res) {
                     await gravar();
                     return res.status(409).json({error:'Asaas confirmou falha. Após corrigir a causa, tente novamente.',statusRepasse});
                 }
-                return res.status(409).json({error:'Transferência já enviada. Aguarde a conclusão e consulte novamente.',statusRepasse});
+                if (['CANCELLED','BLOCKED'].includes(anterior.status)) return res.status(409).json({error:'Transferência cancelada ou bloqueada no Asaas. Confira antes de continuar.',statusRepasse});
+                return res.status(202).json({pending:true,message:'Aguardando confirmação do Asaas.',destino:tipo,statusRepasse});
             }
             statusRepasse[campo]='conferir';
             await gravar();
@@ -338,7 +340,7 @@ export default async function handler(req, res) {
             statusRepasse[campo]=envio.status==='DONE'?'pago':'enviado';
             statusRepasse[campo+'_asaas_id']=envio.id;
             await gravar();
-            if (statusRepasse[campo]==='enviado') return res.status(409).json({error:'Ordem recebida pelo Asaas. Consulte novamente para verificar o resultado.',statusRepasse});
+            if (statusRepasse[campo]==='enviado') return res.status(202).json({pending:true,message:'Ordem recebida. Acompanhando a confirmação do Asaas.',destino:tipo,statusRepasse});
         }
         statusRepasse[mesRef]='recebida';
         delete statusRepasse[mesRef+'_erro'];
