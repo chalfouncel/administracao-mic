@@ -2537,55 +2537,59 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
     emitidas.forEach(mostrarCobrancaEmitida);
   }
 
-  async function realizarTransferencias(idReg, alertSuccess = true) {
-      const btn = document.getElementById(`btn-transf-${idReg}`);
-      if(btn) { btn.innerText = 'Processando...'; btn.disabled = true; }
+  const repassesEmCurso = new Map();
+  function realizarTransferencias(idReg, alertSuccess = true) {
       const mesRef = document.getElementById('filtro-mes').value;
-
-      try {
-          const res = await fetch('/api/transfer', {
-              method: 'POST', headers: { Authorization: 'Bearer '+(getLocalSession()?.access_token || ''), 'Content-Type': 'application/json' },
-              body: JSON.stringify({ idReg, mesRef })
-          });
-          const data = await res.json();
-          if (data.success) {
-              const idx = contratosDB.findIndex(x => String(x.id || x._tempId) === String(idReg));
-              if (idx > -1) {
-                  if (data.statusRepasse) {
-                      contratosDB[idx].status_repasse = JSON.stringify(data.statusRepasse);
-                  } else {
-                      let sR = {}; try { sR = JSON.parse(contratosDB[idx].status_repasse || '{}'); } catch(e){}
-                      sR[mesRef] = 'recebida';
-                      delete sR[`${mesRef}_erro`];
-                      contratosDB[idx].status_repasse = JSON.stringify(sR);
+      const chave = String(idReg)+'|'+mesRef;
+      if (repassesEmCurso.has(chave)) return repassesEmCurso.get(chave);
+      // Adia o início para registrar a trava antes de qualquer chamada ou renderização.
+      const tarefa = Promise.resolve().then(async () => {
+          const nomes = {prop:'proprietário',mic:'M&IC',cond:'condomínio'};
+          const atualizarBotao = texto => {
+              if (document.getElementById('filtro-mes').value !== mesRef) return;
+              const btn = document.getElementById(`btn-transf-${idReg}`);
+              if (btn) { btn.innerText=texto; btn.disabled=true; }
+          };
+          try {
+              for (let tentativa=0; tentativa<24; tentativa++) {
+                  atualizarBotao('Processando repasse…');
+                  const res = await fetch('/api/transfer', {
+                      method:'POST',
+                      headers:{Authorization:'Bearer '+(getLocalSession()?.access_token || ''),'Content-Type':'application/json'},
+                      body:JSON.stringify({idReg,mesRef}),
+                      signal:AbortSignal.timeout(25000)
+                  });
+                  const data = await res.json();
+                  const contrato = contratosDB.find(x=>String(x.id || x._tempId)===String(idReg));
+                  if (contrato && data.statusRepasse) contrato.status_repasse=JSON.stringify(data.statusRepasse);
+                  if (res.ok && data.success && data.statusRepasse?.[mesRef]==='recebida') {
+                      repassesEmCurso.delete(chave);
+                      atualizarInterfaceGeral();
+                      if (alertSuccess) alert('Transferências automáticas concluídas!');
+                      return true;
                   }
-              }
-              if(!alertSuccess && btn) btn.innerText = '✅ Feito';
-              if(alertSuccess) { alert('✅ Transferências automáticas concluídas!'); atualizarInterfaceGeral(); }
-              return true;
-          } else {
-              const idx = contratosDB.findIndex(x => String(x.id || x._tempId) === String(idReg));
-              if (idx > -1) {
-                  if (data.statusRepasse) {
-                      contratosDB[idx].status_repasse = JSON.stringify(data.statusRepasse);
-                  } else {
-                      let sR = {}; try { sR = JSON.parse(contratosDB[idx].status_repasse || '{}'); } catch(e){}
-                      sR[`${mesRef}_erro`] = data.error;
-                      contratosDB[idx].status_repasse = JSON.stringify(sR);
+                  if (res.status===202 && data.pending) {
+                      atualizarBotao('Aguardando '+(nomes[data.destino] || 'Asaas')+'…');
+                      if (tentativa<23) { await new Promise(resolve=>setTimeout(resolve,5000)); continue; }
+                      if (alertSuccess) alert('O Asaas ainda está processando. Os IDs estão salvos. Mantenha os pagamentos existentes e use o botão do card para retomar o acompanhamento mais tarde.');
+                      return false;
                   }
+                  throw new Error(data.error || 'Resposta não confirmada. Confira o repasse antes de continuar.');
               }
-
-              if(btn) { btn.innerText = '💸 Tentar Novamente'; btn.disabled = false; }
-              if(alertSuccess) { alert('Erro na transferência do Asaas: ' + data.error); atualizarInterfaceGeral(); }
-              else { throw new Error(data.error); }
+          } catch (erro) {
+              const mensagem = erro.name==='TimeoutError' || erro.name==='AbortError' || erro instanceof TypeError
+                  ? 'A comunicação foi interrompida. O resultado pode estar pendente. Confira no Asaas antes de retomar; não faça PIX manual para repetir esta operação.'
+                  : erro.message;
+              if (!alertSuccess) throw new Error(mensagem);
+              alert(mensagem);
               return false;
+          } finally {
+              repassesEmCurso.delete(chave);
+              atualizarInterfaceGeral();
           }
-      } catch(e) {
-          if(btn) { btn.innerText = '💸 Tentar Novamente'; btn.disabled = false; }
-          if(alertSuccess) alert('Falha no servidor: ' + e.message);
-          else throw e;
-          return false;
-      }
+      });
+      repassesEmCurso.set(chave,tarefa);
+      return tarefa;
   }
 
   async function transferirTodas() {
@@ -2612,8 +2616,9 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
         const idReg = c.id || c._tempId;
 
         try {
-            await realizarTransferencias(idReg, false);
-            count++;
+            const concluido = await realizarTransferencias(idReg, false);
+            if (concluido) count++;
+            else erros.push(`Imóvel ${c.endereco || idReg}: processamento pendente; acompanhe pelo card.`);
         } catch (err) {
             erros.push(`Imóvel ${c.endereco || idReg}: ${err.message}`);
         }
@@ -2781,11 +2786,12 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
       let bgPainel = isRepasseFeito ? '#dcfce7' : '#f8fafc'; 
       let borderCor = isRepasseFeito ? '#22c55e' : '#cbd5e1'; 
       let acaoHtml = '';
+      const acompanhandoRepasse = repassesEmCurso.has(String(idReg)+'|'+mesRef);
       
-      if (situacaoMes(c,mesRef)==='transportada') { acaoHtml='Saldo transportado. Repasse na competência seguinte.'; } else if (!isCobrancaPaga) {
+      if (acompanhandoRepasse) { acaoHtml='<div role="status" style="padding:12px;text-align:center;">Processando repasse. Aguarde a confirmação do Asaas…</div>'; } else if (situacaoMes(c,mesRef)==='transportada') { acaoHtml='Saldo transportado. Repasse na competência seguinte.'; } else if (!isCobrancaPaga) {
           acaoHtml = `<div style="text-align:center; padding:10px; color:#a16207; background:#fef9c3; border-radius:6px; font-size:0.8rem;">⏳ Aguardando Inquilino pagar no Asaas para liberar repasse.</div>`;
       } else if (isCobrancaPaga && !isRepasseFeito) {
-          acaoHtml = `<button id="btn-transf-${idReg}" class="btn btn-gold" style="width:100%; padding: 12px; font-size: 0.9rem;" onclick="realizarTransferencias('${idReg}')">💸 Realizar Transferências Automáticas</button>`;
+          acaoHtml = `<button id="btn-transf-${idReg}" class="btn btn-gold" style="width:100%; padding: 12px; font-size: 0.9rem;" onclick="realizarTransferencias('${idReg}')">${['prop','mic','cond'].some(tipo => statusRep[mesRef+'_'+tipo] === 'enviado') ? 'Acompanhar e continuar repasse' : '💸 Realizar Transferências Automáticas'}</button>`;
       } else {
           acaoHtml = `<div style="text-align:center; padding:12px; color:#166534; font-size:0.9rem; font-weight:bold; border-top: 1px dashed #22c55e; margin-top: 10px;">✅ Transferências Concluídas!</div>`;
       }
