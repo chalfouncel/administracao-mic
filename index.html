@@ -2468,9 +2468,7 @@ function valorNaCompetencia(c, mes, campo) {
           urlCartao = URL.createObjectURL(blob);
           previaCartao.src = salvarCartao.href = urlCartao;
           previaCartao.hidden = salvarCartao.hidden = false;
-          const conversa = new URL(item.url);
-          conversa.searchParams.delete('text');
-          abrirConversaCartao.href = conversa.href;
+          abrirConversaCartao.href = enderecoConversaCartao(item.url);
           const podeCompartilhar = Boolean(navigator.share && navigator.canShare?.({files:[arquivoCartao]}));
           compartilharCartao.hidden = !podeCompartilhar;
           copiarCartao.hidden = !(navigator.clipboard?.write && typeof ClipboardItem === 'function');
@@ -2495,7 +2493,7 @@ function valorNaCompetencia(c, mes, campo) {
           else window.open(item.url,'_blank','noopener,noreferrer');
       };
       if (!dialogoWhatsApp.open) dialogoWhatsApp.showModal();
-      prepararCartaoWhatsApp();
+      return prepararCartaoWhatsApp();
   }
 
   seletorCartao.onchange = prepararCartaoWhatsApp;
@@ -2519,13 +2517,59 @@ function valorNaCompetencia(c, mes, campo) {
               instrucaoCartao.textContent = 'Compartilhamento indisponível. Copie ou salve o cartão para anexar.';
       }
   };
-  document.addEventListener('click',evento => {
+  function enderecoConversaCartao(url) {
+      const conversa = new URL(url);
+      conversa.searchParams.delete('text');
+      if (!conversa.searchParams.get('phone')) return 'https://web.whatsapp.com/';
+      return conversa.href;
+  }
+
+  let cartaoEmPreparacao = false;
+  document.addEventListener('click',async evento => {
       const link = evento.target.closest('a[href^="https://api.whatsapp.com/send?"]');
       if (!link) return;
-      const texto = new URL(link.href).searchParams.get('text');
+      const url = link.href;
+      const texto = new URL(url).searchParams.get('text');
       if (!texto?.trim()) return;
       evento.preventDefault();
-      escolherEnvioWhatsApp([{texto,url:link.href}]);
+      if (cartaoEmPreparacao) return;
+      const item = {texto,url};
+      if (!navigator.clipboard?.write || typeof ClipboardItem !== 'function') {
+          escolherEnvioWhatsApp([item]);
+          return;
+      }
+
+      cartaoEmPreparacao = true;
+      link.setAttribute('aria-busy','true');
+      let janela;
+      try {
+          const imagem = gerarCartaoWhatsApp(texto);
+          const itemClipboard = new ClipboardItem({'image/png':imagem});
+          const copia = navigator.clipboard.write([itemClipboard]);
+          // Reserva a aba durante o clique. Ao terminar a cópia, carrega a conversa.
+          janela = window.open('about:blank','_blank');
+          if (janela) {
+              janela.opener = null;
+              janela.document.title = 'Preparando cartão M&IC';
+              janela.document.body.textContent = 'Preparando cartão M&IC…';
+              window.focus();
+          }
+          await copia;
+          if (!janela || janela.closed) {
+              await escolherEnvioWhatsApp([item]);
+              instrucaoCartao.textContent = 'Cartão copiado. Abra a conversa pelo botão e cole a imagem com Ctrl+V.';
+              return;
+          }
+          janela.location.replace(enderecoConversaCartao(url));
+          janela.focus();
+      } catch {
+          if (janela && !janela.closed) janela.close();
+          await escolherEnvioWhatsApp([item]);
+          instrucaoCartao.textContent = 'O navegador não conseguiu copiar o cartão diretamente. Use Copiar cartão ou Salvar cartão para anexar.';
+      } finally {
+          cartaoEmPreparacao = false;
+          link.removeAttribute('aria-busy');
+      }
   });
 
   function copiarApenasImagem(idHtml, btn) {
