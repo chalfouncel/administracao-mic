@@ -2385,31 +2385,47 @@ function valorNaCompetencia(c, mes, campo) {
           const largura = 820, margem = 54, area = largura - margem * 2;
           const linhas = [];
           const partes = texto.trim().split(/\r?\n/);
+          const cobranca = partes[0]?.trim() === '*COBRANÇA DE ALUGUEL*';
+          if (cobranca) {
+              const acesso = partes.findIndex(parte => parte.trim().endsWith('*ACESSE A FATURA PARA PAGAR*'));
+              if (acesso >= 0) {
+                  const temEndereco = /^https?:\/\//i.test(partes[acesso+1]?.trim() || '');
+                  const temEspaco = acesso > 0 && !partes[acesso-1].trim();
+                  partes.splice(acesso - Number(temEspaco),1 + Number(temEndereco) + Number(temEspaco));
+              }
+          }
+          const pendencia = cobranca ? partes.findIndex(parte => parte.includes('PENDÊNCIA - CONTAS DE CONSUMO')) : -1;
+          const recuoPendencia = 25, espacoPendencia = 22;
           for (const [i, parte] of partes.entries()) {
               const limpa = parte.replace(/\*([^*\n]+)\*/g, '$1').trim();
               const destaque = limpa && (i === 0 || /^💰|^✅|^TOTAL |^Demonstrativo$/i.test(limpa));
-              const tamanho = i === 0 ? 40 : 29;
-              const fonte = (destaque ? 'bold ' : '') + tamanho + 'px Arial,sans-serif';
+              const blocoPendencia = pendencia >= 0 && i >= pendencia;
+              const tituloPendencia = blocoPendencia && i === pendencia;
+              const tamanho = tituloPendencia ? 35 : blocoPendencia ? 31 : i === 0 ? 40 : 29;
+              const larguraLinha = blocoPendencia ? area - 2 * recuoPendencia : area;
+              const fonte = (destaque || tituloPendencia ? 'bold ' : '') + tamanho + 'px Arial,sans-serif';
               ctx.font = fonte;
               let linha = '';
               const altura = limpa ? tamanho + 13 : 22;
               for (const palavra of limpa.split(/\s+/)) {
                   const candidata = linha ? linha + ' ' + palavra : palavra;
-                  if (ctx.measureText(candidata).width <= area) { linha = candidata; continue; }
-                  if (linha) linhas.push({texto:linha, fonte, altura, destaque});
+                  if (ctx.measureText(candidata).width <= larguraLinha) { linha = candidata; continue; }
+                  if (linha) linhas.push({texto:linha, fonte, altura, destaque, blocoPendencia});
                   linha = '';
                   for (const letra of palavra) {
-                      if (ctx.measureText(linha + letra).width > area && linha) {
-                          linhas.push({texto:linha, fonte, altura, destaque});
+                      if (ctx.measureText(linha + letra).width > larguraLinha && linha) {
+                          linhas.push({texto:linha, fonte, altura, destaque, blocoPendencia});
                           linha = '';
                       }
                       linha += letra;
                   }
               }
-              linhas.push({texto:linha, fonte, altura, destaque});
+              linhas.push({texto:linha, fonte, altura, destaque, blocoPendencia});
           }
           canvas.width = largura;
-          canvas.height = 224 + linhas.reduce((n,l)=>n+l.altura,0) + margem;
+          const alturaPendencia = linhas.reduce((n,l)=>n+(l.blocoPendencia?l.altura:0),0);
+          canvas.height = 224 + linhas.reduce((n,l)=>n+l.altura,0) + margem
+              + (alturaPendencia ? 2 * espacoPendencia : 0);
           ctx.fillStyle = '#fffdf8';
           ctx.fillRect(0,0,canvas.width,canvas.height);
           ctx.fillStyle = '#17191c';
@@ -2421,10 +2437,19 @@ function valorNaCompetencia(c, mes, campo) {
           ctx.fillRect(0,176,largura,6);
           let y = 224;
           ctx.textBaseline = 'top';
+          let faixaDesenhada = false;
           for (const linha of linhas) {
+              if (linha.blocoPendencia && !faixaDesenhada) {
+                  ctx.fillStyle = '#fff0ce';
+                  ctx.fillRect(margem,y,area,alturaPendencia+2*espacoPendencia);
+                  ctx.fillStyle = '#bc741b';
+                  ctx.fillRect(margem,y,7,alturaPendencia+2*espacoPendencia);
+                  y += espacoPendencia;
+                  faixaDesenhada = true;
+              }
               ctx.font = linha.fonte;
-              ctx.fillStyle = linha.destaque ? '#162f29' : '#20242b';
-              ctx.fillText(linha.texto,margem,y);
+              ctx.fillStyle = linha.blocoPendencia ? '#633609' : linha.destaque ? '#162f29' : '#20242b';
+              ctx.fillText(linha.texto,margem+(linha.blocoPendencia ? recuoPendencia : 0),y);
               y += linha.altura;
           }
           return await new Promise((resolve,reject)=>canvas.toBlob(
