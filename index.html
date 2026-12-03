@@ -369,14 +369,19 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
   </div>
 </div>
 
-<dialog id="mic-wpp-envio" aria-labelledby="mic-wpp-titulo" style="width:min(420px,92vw);border:1px solid #cbd5e1;border-radius:12px;padding:22px;">
-  <form method="dialog" style="display:flex;flex-direction:column;gap:12px;">
+<style>#mic-wpp-envio [hidden] {display:none!important;}</style>
+<dialog id="mic-wpp-envio" aria-labelledby="mic-wpp-titulo" style="width:min(460px,92vw);max-height:90dvh;border:1px solid #cbd5e1;border-radius:12px;padding:20px;">
+  <form method="dialog" style="display:grid;gap:10px;">
     <h2 id="mic-wpp-titulo" style="margin:0;font-size:1.15rem;">Compartilhar no WhatsApp</h2>
-    <p id="mic-wpp-instrucao" role="status" style="margin:0;font-size:.9rem;color:#475569;">Escolha como preparar a mensagem.</p>
-    <button type="button" class="btn btn-whatsapp" id="mic-wpp-logo">Copiar logo e abrir WhatsApp</button>
+    <label id="mic-wpp-lote" hidden>Mensagem <select id="mic-wpp-item" style="max-width:100%;"></select></label>
+    <p id="mic-wpp-instrucao" role="status" style="margin:0;font-size:.85rem;color:#475569;"></p>
+    <img id="mic-wpp-previa" alt="Prévia do cartão com a logo M&IC" hidden style="width:100%;max-height:38vh;object-fit:contain;">
+    <button type="button" class="btn btn-whatsapp" id="mic-wpp-copiar" hidden>Copiar cartão</button>
+    <a class="btn btn-dark" id="mic-wpp-abrir" target="_blank" rel="noopener noreferrer" hidden>Abrir conversa para colar o cartão</a>
+    <button type="button" class="btn btn-whatsapp" id="mic-wpp-compartilhar" hidden>Compartilhar cartão</button>
+    <a id="mic-wpp-salvar" download="Cartao-MIC.png" hidden>Salvar cartão para anexar</a>
     <button type="button" class="btn btn-dark" id="mic-wpp-texto">Enviar texto</button>
-    <a id="mic-wpp-baixar-logo" href="/Loga%20marca%20nova.png" download="Logo-MIC.png" hidden>Salvar logo para anexar</a>
-    <button class="btn" id="mic-wpp-fechar">Cancelar</button>
+    <button class="btn">Fechar</button>
   </form>
 </dialog>
 
@@ -2370,72 +2375,157 @@ function valorNaCompetencia(c, mes, campo) {
   
   function formatarMesAno(mesRef) { if(!mesRef) return ''; const meses = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"]; const [ano, mes] = mesRef.split('-'); return `${meses[parseInt(mes)-1]} de ${ano}`; }
 
-  const dialogoWhatsApp = document.getElementById('mic-wpp-envio');
-  const botaoLogoWhatsApp = document.getElementById('mic-wpp-logo');
-  const botaoTextoWhatsApp = document.getElementById('mic-wpp-texto');
-  const fecharWhatsApp = document.getElementById('mic-wpp-fechar');
-  const instrucaoWhatsApp = document.getElementById('mic-wpp-instrucao');
-  const baixarLogoWhatsApp = document.getElementById('mic-wpp-baixar-logo');
-  let abrirWhatsAppSelecionado;
-
-  function escolherEnvioWhatsApp(abrir, textoBotao = 'Enviar texto') {
-      abrirWhatsAppSelecionado = abrir;
-      instrucaoWhatsApp.textContent = 'Escolha como preparar a mensagem.';
-      botaoTextoWhatsApp.textContent = textoBotao;
-      fecharWhatsApp.textContent = 'Cancelar';
-      baixarLogoWhatsApp.hidden = true;
-      dialogoWhatsApp.showModal();
-  }
-
-  async function carregarLogoWhatsApp() {
+  async function gerarCartaoWhatsApp(texto) {
       const resposta = await fetch('/Loga%20marca%20nova.png');
-      if (!resposta.ok) throw new Error('Logo indisponível.');
-      const imagem = await createImageBitmap(await resposta.blob());
+      if (!resposta.ok) throw Error('Logo indisponível.');
+      const logo = await createImageBitmap(await resposta.blob());
       try {
-          const escala = Math.min(1, 640 / Math.max(imagem.width, imagem.height));
           const canvas = document.createElement('canvas');
-          canvas.width = Math.round(imagem.width * escala);
-          canvas.height = Math.round(imagem.height * escala);
-          canvas.getContext('2d').drawImage(imagem, 0, 0, canvas.width, canvas.height);
-          return await new Promise((resolve, reject) => canvas.toBlob(
-              blob => blob ? resolve(blob) : reject(new Error('Falha ao preparar a logo.')), 'image/png'));
+          const ctx = canvas.getContext('2d');
+          const largura = 820, margem = 54, area = largura - margem * 2;
+          const linhas = [];
+          const partes = texto.trim().split(/\r?\n/);
+          for (const [i, parte] of partes.entries()) {
+              const limpa = parte.replace(/\*([^*\n]+)\*/g, '$1').trim();
+              const destaque = limpa && (i === 0 || /^💰|^✅|^TOTAL |^Demonstrativo$/i.test(limpa));
+              const tamanho = i === 0 ? 40 : 29;
+              const fonte = (destaque ? 'bold ' : '') + tamanho + 'px Arial,sans-serif';
+              ctx.font = fonte;
+              let linha = '';
+              const altura = limpa ? tamanho + 13 : 22;
+              for (const palavra of limpa.split(/\s+/)) {
+                  const candidata = linha ? linha + ' ' + palavra : palavra;
+                  if (ctx.measureText(candidata).width <= area) { linha = candidata; continue; }
+                  if (linha) linhas.push({texto:linha, fonte, altura, destaque});
+                  linha = '';
+                  for (const letra of palavra) {
+                      if (ctx.measureText(linha + letra).width > area && linha) {
+                          linhas.push({texto:linha, fonte, altura, destaque});
+                          linha = '';
+                      }
+                      linha += letra;
+                  }
+              }
+              linhas.push({texto:linha, fonte, altura, destaque});
+          }
+          canvas.width = largura;
+          canvas.height = 224 + linhas.reduce((n,l)=>n+l.altura,0) + margem;
+          ctx.fillStyle = '#fffdf8';
+          ctx.fillRect(0,0,canvas.width,canvas.height);
+          ctx.fillStyle = '#17191c';
+          ctx.fillRect(0,0,largura,176);
+          const escala = Math.min(260/logo.width, 134/logo.height);
+          const w = logo.width*escala, h = logo.height*escala;
+          ctx.drawImage(logo,(largura-w)/2,(176-h)/2,w,h);
+          ctx.fillStyle = '#c69b36';
+          ctx.fillRect(0,176,largura,6);
+          let y = 224;
+          ctx.textBaseline = 'top';
+          for (const linha of linhas) {
+              ctx.font = linha.fonte;
+              ctx.fillStyle = linha.destaque ? '#162f29' : '#20242b';
+              ctx.fillText(linha.texto,margem,y);
+              y += linha.altura;
+          }
+          return await new Promise((resolve,reject)=>canvas.toBlob(
+              blob=>blob ? resolve(blob) : reject(Error('Falha ao gerar o cartão.')),'image/png'));
       } finally {
-          imagem.close();
+          logo.close();
       }
   }
 
-  botaoTextoWhatsApp.onclick = () => {
-      const abrir = abrirWhatsAppSelecionado;
-      dialogoWhatsApp.close();
-      abrir();
-  };
-  dialogoWhatsApp.addEventListener('cancel', evento => {
-      if (botaoLogoWhatsApp.disabled) evento.preventDefault();
-  });
-  botaoLogoWhatsApp.onclick = async () => {
-      const abrir = abrirWhatsAppSelecionado;
-      botaoLogoWhatsApp.disabled = botaoTextoWhatsApp.disabled = fecharWhatsApp.disabled = true;
+  const dialogoWhatsApp = document.getElementById('mic-wpp-envio');
+  const controleCartao = nome => document.getElementById('mic-wpp-'+nome);
+  const seletorCartao = controleCartao('item');
+  const instrucaoCartao = controleCartao('instrucao');
+  const previaCartao = controleCartao('previa');
+  const copiarCartao = controleCartao('copiar');
+  const compartilharCartao = controleCartao('compartilhar');
+  const abrirConversaCartao = controleCartao('abrir');
+  const salvarCartao = controleCartao('salvar');
+  let itensCartao = [], arquivoCartao, urlCartao, versaoCartao = 0;
+
+  function limparCartaoWhatsApp() {
+      versaoCartao++;
+      arquivoCartao = null;
+      previaCartao.removeAttribute('src');
+      salvarCartao.removeAttribute('href');
+      if (urlCartao) URL.revokeObjectURL(urlCartao);
+      urlCartao = '';
+      for (const controle of [previaCartao,copiarCartao,compartilharCartao,abrirConversaCartao,salvarCartao]) controle.hidden = true;
+  }
+
+  async function prepararCartaoWhatsApp() {
+      limparCartaoWhatsApp();
+      const versao = versaoCartao;
+      const item = itensCartao[seletorCartao.selectedIndex];
+      if (!item) return;
+      instrucaoCartao.textContent = 'Preparando cartão…';
       try {
-          if (!navigator.clipboard?.write || typeof ClipboardItem !== 'function') throw new Error('Área de transferência indisponível.');
-          const logo = carregarLogoWhatsApp();
-          await navigator.clipboard.write([new ClipboardItem({'image/png': logo})]);
-          instrucaoWhatsApp.textContent = 'Logo copiada. No WhatsApp, cole a imagem com Ctrl+V e confira o texto antes de enviar.';
-          fecharWhatsApp.textContent = 'Fechar';
-          botaoTextoWhatsApp.textContent = 'Abrir WhatsApp com a logo copiada';
-          abrir();
+          const blob = await gerarCartaoWhatsApp(item.texto);
+          if (versao !== versaoCartao) return;
+          arquivoCartao = new File([blob],'Cartao-MIC.png',{type:'image/png'});
+          urlCartao = URL.createObjectURL(blob);
+          previaCartao.src = salvarCartao.href = urlCartao;
+          previaCartao.hidden = salvarCartao.hidden = false;
+          const conversa = new URL(item.url);
+          conversa.searchParams.delete('text');
+          abrirConversaCartao.href = conversa.href;
+          const podeCompartilhar = Boolean(navigator.share && navigator.canShare?.({files:[arquivoCartao]}));
+          compartilharCartao.hidden = !podeCompartilhar;
+          copiarCartao.hidden = !(navigator.clipboard?.write && typeof ClipboardItem === 'function');
+          abrirConversaCartao.hidden = false;
+          instrucaoCartao.textContent = 'Compartilhe o cartão ou copie a imagem, abra a conversa e cole antes de enviar.';
       } catch {
-          instrucaoWhatsApp.textContent = 'Seu navegador não copiou a logo. Você pode salvar a imagem e anexá-la no WhatsApp.';
-          baixarLogoWhatsApp.hidden = false;
-      } finally {
-          botaoLogoWhatsApp.disabled = botaoTextoWhatsApp.disabled = fecharWhatsApp.disabled = false;
+          if (versao === versaoCartao) instrucaoCartao.textContent = 'O cartão ficou indisponível. Você pode enviar o texto.';
+      }
+  }
+
+  function escolherEnvioWhatsApp(itens, abrirTexto, textoBotao = 'Enviar texto') {
+      if (!itens.length) return;
+      itensCartao = itens;
+      seletorCartao.replaceChildren(...itens.map((item,i)=>new Option(item.nome || 'Mensagem '+(i+1))));
+      controleCartao('lote').hidden = itens.length < 2;
+      const botao = controleCartao('texto');
+      botao.textContent = textoBotao;
+      botao.onclick = () => {
+          const item = itensCartao[seletorCartao.selectedIndex];
+          dialogoWhatsApp.close();
+          if (abrirTexto) abrirTexto();
+          else window.open(item.url,'_blank','noopener,noreferrer');
+      };
+      if (!dialogoWhatsApp.open) dialogoWhatsApp.showModal();
+      prepararCartaoWhatsApp();
+  }
+
+  seletorCartao.onchange = prepararCartaoWhatsApp;
+  dialogoWhatsApp.addEventListener('close',limparCartaoWhatsApp);
+  copiarCartao.onclick = async () => {
+      if (!arquivoCartao) return;
+      const versao = versaoCartao;
+      try {
+          await navigator.clipboard.write([new ClipboardItem({'image/png':arquivoCartao})]);
+          if (versao === versaoCartao) instrucaoCartao.textContent = 'Cartão copiado. Abra a conversa e cole a imagem com Ctrl+V.';
+      } catch {
+          if (versao === versaoCartao) instrucaoCartao.textContent = 'O navegador bloqueou a cópia. Salve o cartão e anexe a imagem no WhatsApp.';
       }
   };
-
-  document.addEventListener('click', evento => {
+  compartilharCartao.onclick = async () => {
+      if (!arquivoCartao) return;
+      const versao = versaoCartao;
+      try { await navigator.share({files:[arquivoCartao]}); }
+      catch (erro) {
+          if (versao === versaoCartao && erro.name !== 'AbortError')
+              instrucaoCartao.textContent = 'Compartilhamento indisponível. Copie ou salve o cartão para anexar.';
+      }
+  };
+  document.addEventListener('click',evento => {
       const link = evento.target.closest('a[href^="https://api.whatsapp.com/send?"]');
       if (!link) return;
+      const texto = new URL(link.href).searchParams.get('text');
+      if (!texto?.trim()) return;
       evento.preventDefault();
-      escolherEnvioWhatsApp(() => window.open(link.href, '_blank', 'noopener,noreferrer'));
+      escolherEnvioWhatsApp([{texto,url:link.href}]);
   });
 
   function copiarApenasImagem(idHtml, btn) {
@@ -2464,21 +2554,21 @@ function valorNaCompetencia(c, mes, campo) {
      });
 
      if(marcados.length === 0) return alert('Nenhum imóvel disponível para envio.');
-     if(!confirm(`Deseja abrir o WhatsApp Web em sequência para os ${marcados.length} contatos?\nCertifique-se de que as janelas pop-up estão liberadas no seu navegador.`)) return;
 
-     escolherEnvioWhatsApp(async () => {
-     for(let i = 0; i < marcados.length; i++) {
-         const c = marcados[i];
-         const idTextArea = tipo === 'cobranca' ? `txt-cob-${c.id || c._tempId}` : `txt-rep-${c.id || c._tempId}`;
-         const el = document.getElementById(idTextArea);
-         if(el) {
-             const telefone = tipo === 'cobranca' ? String(c.telefone_inquilino).replace(/\D/g,'') : String(c.telefone_proprietario).replace(/\D/g,'');
-             const url = `https://api.whatsapp.com/send?phone=55${telefone}&text=${encodeURIComponent(el.value)}`;
-             window.open(url, '_blank', 'noopener,noreferrer');
-             await new Promise(r => setTimeout(r, 1500));
-         }
+     const mensagens = [];
+     for (const c of marcados) {
+         const id = c.id || c._tempId;
+         const cobranca = tipo === 'cobranca';
+         const texto = document.getElementById((cobranca ? 'txt-cob-' : 'txt-rep-')+id)?.value;
+         if (!texto?.trim()) continue;
+         let telefone = String((cobranca ? c.telefone_inquilino : c.telefone_proprietario) || '').replace(/\D/g,'');
+         if (telefone.length===10 || telefone.length===11) telefone='55'+telefone;
+         const url = new URL('https://api.whatsapp.com/send');
+         if (/^55\d{10,11}$/.test(telefone)) url.searchParams.set('phone',telefone);
+         url.searchParams.set('text',texto);
+         mensagens.push({nome:(cobranca ? c.inquilino : c.proprietario) || c.endereco,texto,url:url.href});
      }
-     });
+     escolherEnvioWhatsApp(mensagens);
   }
 
     function recebidoEmDinheiro(estado, mes) {
@@ -3334,7 +3424,7 @@ let badgeRep = `
 
   document.getElementById('btn-share-pdf').addEventListener('click', () => {
       if(!lastGeneratedPdfBlob) return;
-      escolherEnvioWhatsApp(compartilharRelatorioWhatsApp, 'Compartilhar PDF e texto');
+      escolherEnvioWhatsApp([{texto:lastGeneratedPdfText,url:'https://api.whatsapp.com/send?text='+encodeURIComponent(lastGeneratedPdfText)}], compartilharRelatorioWhatsApp, 'Compartilhar PDF e texto');
   });
 
   async function compartilharRelatorioWhatsApp() {
