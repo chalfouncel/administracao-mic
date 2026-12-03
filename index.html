@@ -2394,7 +2394,7 @@ function valorNaCompetencia(c, mes, campo) {
                   partes.splice(acesso - Number(temEspaco),1 + Number(temEndereco) + Number(temEspaco));
               }
           }
-          const pendencia = cobranca ? partes.findIndex(parte => parte.includes('PENDÊNCIA - CONTAS DE CONSUMO')) : -1;
+          const pendencia = cobranca ? partes.findIndex(parte => /PENDÊNCIA\s*[-–—]\s*CONTAS DE CONSUMO/i.test(parte)) : -1;
           const recuoPendencia = 25, espacoPendencia = 22;
           for (const [i, parte] of partes.entries()) {
               const limpa = parte.replace(/\*([^*\n]+)\*/g, '$1').trim();
@@ -2410,22 +2410,24 @@ function valorNaCompetencia(c, mes, campo) {
               for (const palavra of limpa.split(/\s+/)) {
                   const candidata = linha ? linha + ' ' + palavra : palavra;
                   if (ctx.measureText(candidata).width <= larguraLinha) { linha = candidata; continue; }
-                  if (linha) linhas.push({texto:linha, fonte, altura, destaque, blocoPendencia});
+                  if (linha) linhas.push({texto:linha, fonte, altura, destaque, blocoPendencia, tituloPendencia});
                   linha = '';
                   for (const letra of palavra) {
                       if (ctx.measureText(linha + letra).width > larguraLinha && linha) {
-                          linhas.push({texto:linha, fonte, altura, destaque, blocoPendencia});
+                          linhas.push({texto:linha, fonte, altura, destaque, blocoPendencia, tituloPendencia});
                           linha = '';
                       }
                       linha += letra;
                   }
               }
-              linhas.push({texto:linha, fonte, altura, destaque, blocoPendencia});
+              linhas.push({texto:linha, fonte, altura, destaque, blocoPendencia, tituloPendencia});
           }
           canvas.width = largura;
           const alturaPendencia = linhas.reduce((n,l)=>n+(l.blocoPendencia?l.altura:0),0);
+          const alturaTituloPendencia = linhas.reduce((n,l)=>n+(l.tituloPendencia?l.altura:0),0);
+          const separacaoPendencia = 2 * espacoPendencia;
           canvas.height = 224 + linhas.reduce((n,l)=>n+l.altura,0) + margem
-              + (alturaPendencia ? 2 * espacoPendencia : 0);
+              + (alturaPendencia ? 2 * espacoPendencia + separacaoPendencia : 0);
           ctx.fillStyle = '#fffdf8';
           ctx.fillRect(0,0,canvas.width,canvas.height);
           ctx.fillStyle = '#17191c';
@@ -2438,17 +2440,26 @@ function valorNaCompetencia(c, mes, campo) {
           let y = 224;
           ctx.textBaseline = 'top';
           let faixaDesenhada = false;
+          let corpoPendenciaIniciado = false;
           for (const linha of linhas) {
               if (linha.blocoPendencia && !faixaDesenhada) {
-                  ctx.fillStyle = '#fff0ce';
-                  ctx.fillRect(margem,y,area,alturaPendencia+2*espacoPendencia);
-                  ctx.fillStyle = '#bc741b';
-                  ctx.fillRect(margem,y,7,alturaPendencia+2*espacoPendencia);
+                  const alturaFaixa = alturaPendencia + 2 * espacoPendencia + separacaoPendencia;
+                  ctx.fillStyle = '#fff0e9';
+                  ctx.fillRect(margem,y,area,alturaFaixa);
+                  ctx.strokeStyle = '#992d20';
+                  ctx.lineWidth = 3;
+                  ctx.strokeRect(margem,y,area,alturaFaixa);
+                  ctx.fillStyle = '#992d20';
+                  ctx.fillRect(margem,y,area,alturaTituloPendencia+2*espacoPendencia);
                   y += espacoPendencia;
                   faixaDesenhada = true;
               }
+              if (linha.blocoPendencia && !linha.tituloPendencia && !corpoPendenciaIniciado) {
+                  y += separacaoPendencia;
+                  corpoPendenciaIniciado = true;
+              }
               ctx.font = linha.fonte;
-              ctx.fillStyle = linha.blocoPendencia ? '#633609' : linha.destaque ? '#162f29' : '#20242b';
+              ctx.fillStyle = linha.tituloPendencia ? '#ffffff' : linha.blocoPendencia ? '#491d18' : linha.destaque ? '#162f29' : '#20242b';
               ctx.fillText(linha.texto,margem+(linha.blocoPendencia ? recuoPendencia : 0),y);
               y += linha.altura;
           }
