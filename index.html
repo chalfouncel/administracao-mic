@@ -369,6 +369,17 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
   </div>
 </div>
 
+<dialog id="mic-wpp-envio" aria-labelledby="mic-wpp-titulo" style="width:min(420px,92vw);border:1px solid #cbd5e1;border-radius:12px;padding:22px;">
+  <form method="dialog" style="display:flex;flex-direction:column;gap:12px;">
+    <h2 id="mic-wpp-titulo" style="margin:0;font-size:1.15rem;">Compartilhar no WhatsApp</h2>
+    <p id="mic-wpp-instrucao" role="status" style="margin:0;font-size:.9rem;color:#475569;">Escolha como preparar a mensagem.</p>
+    <button type="button" class="btn btn-whatsapp" id="mic-wpp-logo">Copiar logo e abrir WhatsApp</button>
+    <button type="button" class="btn btn-dark" id="mic-wpp-texto">Enviar texto</button>
+    <a id="mic-wpp-baixar-logo" href="/Loga%20marca%20nova.png" download="Logo-MIC.png" hidden>Salvar logo para anexar</a>
+    <button class="btn" id="mic-wpp-fechar">Cancelar</button>
+  </form>
+</dialog>
+
 <div id="relatorio-modal">
   <div class="auth-card" style="border-top: 4px solid #0284c7;">
     <h3 style="color:var(--primary); margin-bottom:10px;">📊 Mês Fechado!</h3>
@@ -1683,7 +1694,7 @@ function valorNaCompetencia(c, mes, campo) {
 
   function mensagemCobrancaWhatsApp(recibo, mesRef, link, nomeAlternativo) {
       const texto = [
-          '🏡 *M&IC | COBRANÇA DE ALUGUEL*',
+          '*COBRANÇA DE ALUGUEL*',
           '',
           'Olá, *' + (recibo.nome || nomeAlternativo || 'inquilino(a)') + '*!',
           'Segue o demonstrativo da sua locação.',
@@ -2359,6 +2370,74 @@ function valorNaCompetencia(c, mes, campo) {
   
   function formatarMesAno(mesRef) { if(!mesRef) return ''; const meses = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"]; const [ano, mes] = mesRef.split('-'); return `${meses[parseInt(mes)-1]} de ${ano}`; }
 
+  const dialogoWhatsApp = document.getElementById('mic-wpp-envio');
+  const botaoLogoWhatsApp = document.getElementById('mic-wpp-logo');
+  const botaoTextoWhatsApp = document.getElementById('mic-wpp-texto');
+  const fecharWhatsApp = document.getElementById('mic-wpp-fechar');
+  const instrucaoWhatsApp = document.getElementById('mic-wpp-instrucao');
+  const baixarLogoWhatsApp = document.getElementById('mic-wpp-baixar-logo');
+  let abrirWhatsAppSelecionado;
+
+  function escolherEnvioWhatsApp(abrir, textoBotao = 'Enviar texto') {
+      abrirWhatsAppSelecionado = abrir;
+      instrucaoWhatsApp.textContent = 'Escolha como preparar a mensagem.';
+      botaoTextoWhatsApp.textContent = textoBotao;
+      fecharWhatsApp.textContent = 'Cancelar';
+      baixarLogoWhatsApp.hidden = true;
+      dialogoWhatsApp.showModal();
+  }
+
+  async function carregarLogoWhatsApp() {
+      const resposta = await fetch('/Loga%20marca%20nova.png');
+      if (!resposta.ok) throw new Error('Logo indisponível.');
+      const imagem = await createImageBitmap(await resposta.blob());
+      try {
+          const escala = Math.min(1, 640 / Math.max(imagem.width, imagem.height));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.round(imagem.width * escala);
+          canvas.height = Math.round(imagem.height * escala);
+          canvas.getContext('2d').drawImage(imagem, 0, 0, canvas.width, canvas.height);
+          return await new Promise((resolve, reject) => canvas.toBlob(
+              blob => blob ? resolve(blob) : reject(new Error('Falha ao preparar a logo.')), 'image/png'));
+      } finally {
+          imagem.close();
+      }
+  }
+
+  botaoTextoWhatsApp.onclick = () => {
+      const abrir = abrirWhatsAppSelecionado;
+      dialogoWhatsApp.close();
+      abrir();
+  };
+  dialogoWhatsApp.addEventListener('cancel', evento => {
+      if (botaoLogoWhatsApp.disabled) evento.preventDefault();
+  });
+  botaoLogoWhatsApp.onclick = async () => {
+      const abrir = abrirWhatsAppSelecionado;
+      botaoLogoWhatsApp.disabled = botaoTextoWhatsApp.disabled = fecharWhatsApp.disabled = true;
+      try {
+          if (!navigator.clipboard?.write || typeof ClipboardItem !== 'function') throw new Error('Área de transferência indisponível.');
+          const logo = carregarLogoWhatsApp();
+          await navigator.clipboard.write([new ClipboardItem({'image/png': logo})]);
+          instrucaoWhatsApp.textContent = 'Logo copiada. No WhatsApp, cole a imagem com Ctrl+V e confira o texto antes de enviar.';
+          fecharWhatsApp.textContent = 'Fechar';
+          botaoTextoWhatsApp.textContent = 'Abrir WhatsApp com a logo copiada';
+          abrir();
+      } catch {
+          instrucaoWhatsApp.textContent = 'Seu navegador não copiou a logo. Você pode salvar a imagem e anexá-la no WhatsApp.';
+          baixarLogoWhatsApp.hidden = false;
+      } finally {
+          botaoLogoWhatsApp.disabled = botaoTextoWhatsApp.disabled = fecharWhatsApp.disabled = false;
+      }
+  };
+
+  document.addEventListener('click', evento => {
+      const link = evento.target.closest('a[href^="https://api.whatsapp.com/send?"]');
+      if (!link) return;
+      evento.preventDefault();
+      escolherEnvioWhatsApp(() => window.open(link.href, '_blank', 'noopener,noreferrer'));
+  });
+
   function copiarApenasImagem(idHtml, btn) {
       const el = document.getElementById(idHtml); const txtOrig = btn.innerText; btn.innerText = "Copiando...";
       html2canvas(el, { scale: 2, backgroundColor: "#ffffff" }).then(canvas => {
@@ -2387,6 +2466,7 @@ function valorNaCompetencia(c, mes, campo) {
      if(marcados.length === 0) return alert('Nenhum imóvel disponível para envio.');
      if(!confirm(`Deseja abrir o WhatsApp Web em sequência para os ${marcados.length} contatos?\nCertifique-se de que as janelas pop-up estão liberadas no seu navegador.`)) return;
 
+     escolherEnvioWhatsApp(async () => {
      for(let i = 0; i < marcados.length; i++) {
          const c = marcados[i];
          const idTextArea = tipo === 'cobranca' ? `txt-cob-${c.id || c._tempId}` : `txt-rep-${c.id || c._tempId}`;
@@ -2394,10 +2474,11 @@ function valorNaCompetencia(c, mes, campo) {
          if(el) {
              const telefone = tipo === 'cobranca' ? String(c.telefone_inquilino).replace(/\D/g,'') : String(c.telefone_proprietario).replace(/\D/g,'');
              const url = `https://api.whatsapp.com/send?phone=55${telefone}&text=${encodeURIComponent(el.value)}`;
-             window.open(url, '_blank');
+             window.open(url, '_blank', 'noopener,noreferrer');
              await new Promise(r => setTimeout(r, 1500));
          }
      }
+     });
   }
 
     function recebidoEmDinheiro(estado, mes) {
@@ -2567,7 +2648,7 @@ function valorNaCompetencia(c, mes, campo) {
       const baseTotal = pAlug + pCond + mAlug + mCond + iptu + bomb + seg + out - desc;
       const totalComTarifa = baseTotal + vTarifaBancaria;
 
-      let texto = `Prezado(a) ${c.inquilino}, \nSegue a locação de *${formatarMesAno(mesRef)}* (Venc: ${vencimento.formatada}):\n\n`;
+      let texto = `*COBRANÇA DE ALUGUEL*\n\nPrezado(a) ${c.inquilino}, \nSegue a locação de *${formatarMesAno(mesRef)}* (Venc: ${vencimento.formatada}):\n\n`;
       let linhasCard = '';
       
       let descOutras = v.desc_outras ? ` (${v.desc_outras})` : '';
@@ -2849,7 +2930,7 @@ function valorNaCompetencia(c, mes, campo) {
       const tituloValorRepasse = isRepasseFeito ? 'TOTAL REPASSADO' : 'VALOR DO REPASSE';
       const situacaoTextoRepasse = isRepasseFeito ? 'Repasse confirmado no sistema' : 'Repasse ainda não confirmado';
       let texto = [
-          '🏡 *M&IC | DEMONSTRATIVO DE REPASSE*', '',
+          '*DEMONSTRATIVO DE REPASSE*', '',
           'Olá, *' + (c.proprietario || 'proprietário(a)') + '*!', '',
           '📅 *Referência:* ' + repasseMesTexto,
           '📍 *Imóvel:* ' + (c.endereco || 'Não informado'), '',
@@ -2986,7 +3067,7 @@ function valorNaCompetencia(c, mes, campo) {
           ? linhas.map(([nome,quantia])=>'▪️ '+nome+': '+(quantia<0?'− ':'')+fmtMoeda(Math.abs(quantia)))
           : ['▪️ Rateio da competência: '+fmtMoeda(valor)];
       const titulos = {prop:'REPASSE DE ALUGUEL',mic:'REPASSE DE ADMINISTRAÇÃO',cond:'PAGAMENTO DE CONDOMÍNIO'};
-      const mensagem = ['🏡 *M&IC | '+titulos[tipo]+'*',''];
+      const mensagem = ['*'+titulos[tipo]+'*',''];
       if (tipo==='prop') mensagem.push('Olá, *'+(c.proprietario || 'proprietário(a)')+'*!','');
       if (tipo==='cond') mensagem.push('Olá!','');
       mensagem.push('📅 *Referência:* '+formatarMesAno(mesRef),'📍 *Imóvel:* '+(c.endereco || 'Não informado'));
@@ -3239,7 +3320,7 @@ let badgeRep = `
       });
 
       lastGeneratedPdfBlob = doc.output('blob');
-      lastGeneratedPdfText = `📊 *M&IC Corretores*\nSegue o relatório gerencial referente a *${mesFormatado}*.\n\nContratos Ativos: ${ativos}\nVolume Arrecadado: ${vol}\nFaturamento M&IC: ${fat}`;
+      lastGeneratedPdfText = `*RELATÓRIO GERENCIAL*\nSegue o relatório gerencial referente a *${mesFormatado}*.\n\nContratos Ativos: ${ativos}\nVolume Arrecadado: ${vol}\nFaturamento M&IC: ${fat}`;
       
       document.getElementById('relatorio-modal').style.display = 'flex';
       avancarMesAutomaticamente();
@@ -3251,7 +3332,12 @@ let badgeRep = `
       const a = document.createElement('a'); a.href = pdfUrl; a.download = `Relatorio_Gerencial_MIC.pdf`; a.click();
   });
 
-  document.getElementById('btn-share-pdf').addEventListener('click', async () => {
+  document.getElementById('btn-share-pdf').addEventListener('click', () => {
+      if(!lastGeneratedPdfBlob) return;
+      escolherEnvioWhatsApp(compartilharRelatorioWhatsApp, 'Compartilhar PDF e texto');
+  });
+
+  async function compartilharRelatorioWhatsApp() {
       if(!lastGeneratedPdfBlob) return;
       const file = new File([lastGeneratedPdfBlob], `Relatorio_Gerencial_MIC.pdf`, { type: 'application/pdf' });
       if (navigator.canShare && navigator.canShare({ files: [file] })) {
@@ -3259,9 +3345,9 @@ let badgeRep = `
       } else {
           alert('O seu dispositivo não suporta envio direto para o WhatsApp. O PDF será baixado agora e o WhatsApp será aberto em seguida para que você anexe o arquivo manualmente.');
           document.getElementById('btn-baixar-pdf').click();
-          window.open(`https://api.whatsapp.com/send?text=${encodeURIComponent(lastGeneratedPdfText)}`, '_blank');
+          window.open(`https://api.whatsapp.com/send?text=${encodeURIComponent(lastGeneratedPdfText)}`, '_blank', 'noopener,noreferrer');
       }
-  });
+  }
 </script>
 <div id="mic-ficha" hidden><section class="mic-drawer" role="dialog" aria-modal="true" aria-labelledby="mic-ficha-titulo"><button id="mic-fechar" class="mic-close" aria-label="Fechar ficha">×</button><span class="mic-eyebrow">Ficha do contrato</span><h2 id="mic-ficha-titulo"></h2><div class="mic-drawer-tabs"><button data-mic-aba="contrato">Contrato</button><button data-mic-aba="pessoas">Pessoas e repasse</button><button data-mic-aba="documento">Documento</button></div><div id="mic-ficha-conteudo"></div><div class="mic-buttons" id="mic-ficha-acoes"></div></section></div>
 <script id="mic-mobile-v2-ui">
