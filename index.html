@@ -2519,8 +2519,21 @@ function valorNaCompetencia(c, mes, campo) {
   };
   function enderecoConversaCartao(url) {
       const conversa = new URL(url);
+      const mensagem = conversa.searchParams.get('text') || '';
       conversa.searchParams.delete('text');
-      if (!conversa.searchParams.get('phone')) return 'https://web.whatsapp.com/';
+      const linhas = mensagem.split(/\r?\n/);
+      if (linhas[0]?.trim() === '*COBRANÇA DE ALUGUEL*') {
+          const posicao = linhas.findIndex(linha => linha.endsWith('*ACESSE A FATURA PARA PAGAR*'));
+          let fatura;
+          if (posicao >= 0) {
+              try { fatura = new URL(linhas[posicao + 1]?.trim()); } catch (_) {}
+          }
+          if (fatura?.protocol === 'https:' && /^(?:[a-z0-9-]+\.)*asaas\.com$/i.test(fatura.hostname)
+              && !fatura.username && !fatura.password) {
+              conversa.searchParams.set('text', 'Link para pagamento no Asaas:\n' + fatura.href);
+          }
+      }
+      if (!conversa.searchParams.get('phone') && !conversa.searchParams.has('text')) return 'https://web.whatsapp.com/';
       return conversa.href;
   }
 
