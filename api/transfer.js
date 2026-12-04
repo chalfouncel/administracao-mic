@@ -9,10 +9,8 @@ function valorNaCompetencia(c, mes, campo) {
 }
 
 
-export default async function handler(req, res) {
-    if (req.method !== 'POST') return res.status(405).json({ error: "Método não permitido" });
-
-    const { idReg, mesRef } = req.body;
+async function processarContrato(job,res) {
+    const {contrato:idReg, mes:mesRef}=job;
     const SUPABASE_URL = 'https://uztsmkhlvoemjbbyebcr.supabase.co';
     const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_KEY;
     const ASAAS_KEY = process.env.ASAAS_API_KEY;
@@ -27,15 +25,6 @@ export default async function handler(req, res) {
     try {
         if (!/^[a-zA-Z0-9_-]+$/.test(String(idReg ?? '')) || !/^\d{4}-(0[1-9]|1[0-2])$/.test(mesRef || '')) return res.status(400).json({error:'Locação ou competência inválida.'});
 
-        const authorization = req.headers.authorization || '';
-        if (!/^Bearer [^ ]+$/.test(authorization)) return res.status(401).json({error:'Entre novamente no painel.'});
-        const usuarioRes = await fetch(SUPABASE_URL+'/auth/v1/user',{headers:{apikey:SUPABASE_KEY,Authorization:authorization}});
-        if (!usuarioRes.ok) return res.status(401).json({error:'Sessão não confirmada.'});
-        const usuario = await usuarioRes.json();
-        let claims;
-        try { claims = JSON.parse(Buffer.from(authorization.split('.')[1], 'base64url').toString()); } catch {}
-        if (!usuario.id || claims?.sub !== usuario.id || claims?.aal !== 'aal2' || !usuario.email)
-            return res.status(403).json({error:'Conclua a autenticação em duas etapas.'});
         const resGet = await fetch(`${SUPABASE_URL}/rest/v1/locacoes?id=eq.${idReg}`, {
             headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` }
         });
@@ -45,7 +34,10 @@ export default async function handler(req, res) {
         const dataGet = await resGet.json();
         if (!dataGet || dataGet.length === 0) return res.status(400).json({ error: 'Contrato não encontrado' });
         const c = dataGet[0];
-        if (c.user_email?.toLowerCase() !== usuario.email.toLowerCase()) return res.status(403).json({error:'Acesso restrito ao responsável por esta locação.'});
+        if (c.user_email?.toLowerCase() !== job.email.toLowerCase()) return res.status(403).json({error:'Acesso restrito ao responsável por esta locação.'});
+
+        if (Object.entries(job.base).some(([key,value])=>JSON.stringify(c[key])!==JSON.stringify(value)))
+            return res.status(409).json({error:'Cadastro ou cobrança alterado após a autorização. Confira o rateio.'});
 
         function pM(str) {
             if (!str || String(str).toLowerCase() === 'não' || String(str).toLowerCase() === 'nao') return 0;
@@ -272,6 +264,7 @@ export default async function handler(req, res) {
         async function gravar() {
             const filtro = v => v == null ? 'is.null' : 'eq.'+v;
             const q = new URLSearchParams({id:'eq.'+idReg,status_repasse:filtro(esperado),status_cobranca:filtro(c.status_cobranca),lancamentos_mensais:filtro(c.lancamentos_mensais),historico_reajuste:filtro(c.historico_reajuste),select:'id'});
+            for (const [key,value] of Object.entries(job.base)) q.set(key,filtro(value));
             const valor = JSON.stringify(statusRepasse);
             const r = await fetch(SUPABASE_URL+'/rest/v1/locacoes?'+q,{method:'PATCH',
                 headers:{apikey:SUPABASE_KEY,Authorization:'Bearer '+SUPABASE_KEY,'Content-Type':'application/json',Prefer:'return=representation'},
@@ -311,6 +304,9 @@ export default async function handler(req, res) {
         ];
         for (const [tipo,valor,chave] of destinos) {
             const estado=statusRepasse[mesRef+'_'+tipo];
+            if (statusRepasse[mesRef+'_'+tipo+'_asaas_id'] && !['enviado','pago'].includes(estado)) {
+                return res.status(409).json({error:'Já existe ID bancário para '+tipo+'. Confira antes de autorizar nova ordem.',statusRepasse});
+            }
             if (estado==='conferir') return res.status(409).json({error:'Confira o PIX de '+tipo+' no Asaas antes de liberar outra tentativa.',statusRepasse});
             if (!Number.isFinite(valor) || valor<0 || (valor>0 && !chave && estado!=='pago')) throw Error('Confira valor e destino do repasse.');
         }
@@ -361,3 +357,41 @@ export default async function handler(req, res) {
         return res.status(500).json({ error: error.message });
     }
 }
+
+const filaBase = 'https://uztsmkhlvoemjbbyebcr.supabase.co/rest/v1';
+async function filaRequest(path, method, body) {
+    const key = process.env.SUPABASE_SERVICE_KEY;
+    if (!key) throw Error('Verifique SUPABASE_SERVICE_KEY.');
+    const response = await fetch(filaBase + path, {
+        method, headers:{apikey:key,Authorization:'Bearer '+key,'Content-Type':'application/json',Prefer:'return=representation'},
+        body:JSON.stringify(body)
+    });
+    if (!response.ok) throw Error('Falha ao acessar a fila: HTTP '+response.status);
+    return response.json();
+}
+
+export default async function handler(req,res) {
+    if (req.method !== 'POST') return res.status(405).json({error:'Método inválido.'});
+    if (req.body?.acao !== 'processarFila') return res.status(409).json({error:'Atualize o painel para autorizar o repasse na fila.'});
+    const secret=process.env.REPASSE_WORKER_SECRET;
+    if (!secret || secret.length<32 || req.headers.authorization!=='Bearer '+secret)
+        return res.status(403).json({error:'Autorização inválida.'});
+    try {
+        const [job]=await filaRequest('/rpc/mic_reservar_repasse','POST',{});
+        if (!job) return res.status(200).json({disponivel:false});
+        let code, result;
+        const resposta={status(n){code=n;return this},json(data){result=data}};
+        await processarContrato(job,resposta);
+        const done=code===200 && result?.success && result.statusRepasse?.[job.mes]==='recebida';
+        const falhas=code>=500 ? job.falhas+1 : 0;
+        const aguardar=(code===202 && result?.pending) || (code>=500 && falhas<5);
+        const estado=done?'concluido':aguardar?'aguardando':'conferir';
+        const patch={estado,falhas,reserva:null,detalhe:done?'':String(result?.error || result?.message || 'Conferir repasse.').slice(0,700),
+            proxima:new Date(Date.now()+60000).toISOString()};
+        const query=new URLSearchParams({contrato:'eq.'+job.contrato,mes:'eq.'+job.mes,reserva:'eq.'+job.reserva,select:'contrato'});
+        const updated=await filaRequest('/mic_fila_repasse?'+query,'PATCH',patch);
+        if (updated.length!==1) throw Error('Reserva da fila alterada.');
+        return res.status(200).json({estado});
+    } catch (e) { return res.status(503).json({error:e.message}); }
+}
+
