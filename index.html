@@ -3220,6 +3220,38 @@ function valorNaCompetencia(c, mes, campo) {
       return '<a aria-label="Enviar mensagem de repasse pelo WhatsApp" target="_blank" rel="noopener noreferrer" title="'+(telefone?'Abrir mensagem para o recebedor':'Escolher destinatário no WhatsApp')+'" href="'+url+'" style="'+estilo+'color:#15803d;">'+iconeWhatsApp+'</a>';
   }
 
+  const datasGerenciais=new Map();
+  let consultasGerenciais=Promise.resolve();
+  function datasContrato(c,mes) {
+      const chave=JSON.stringify([getLocalSession()?.user?.id,c.id,mes,c.status_cobranca,c.status_repasse]);
+      let item=datasGerenciais.get(chave);
+      if(item && Date.now()<item.expira) return item;
+      item={expira:Infinity,carregando:true};
+      datasGerenciais.set(chave,item);
+      consultasGerenciais=consultasGerenciais.then(async()=>{
+          try {
+              if(document.getElementById('filtro-mes').value!==mes) {datasGerenciais.delete(chave);return;}
+              const r=await fetch('/api/asaas?acao=datas_gerencial&externalReference='+encodeURIComponent(c.id+'||'+mes),{
+                  headers:{Authorization:'Bearer '+(getLocalSession()?.access_token || '')},signal:AbortSignal.timeout(25000)
+              });
+              if(!r.ok) throw Error();
+              Object.assign(item,await r.json()); item.expira=Date.now()+(item.incompleto || !item.pagamento || item.pagamento.length===10 || !item.repasse?60000:3600000);
+          } catch {item.indisponivel=true;item.expira=Date.now()+60000;}
+          finally {
+              item.carregando=false;
+              if(document.getElementById('filtro-mes').value===mes && document.getElementById('tab-resumo_gerencial').classList.contains('active')) renderizarGerencial();
+          }
+      });
+      return item;
+  }
+  function legendaData(item,campo) {
+      const d=item?.[campo];
+      let texto=item?.carregando?'Consultando…':item?.indisponivel || item?.incompleto?'Consulta indisponível':'Data não disponível';
+      if(d?.length===10) texto=d.split('-').reverse().join('/')+' · hora indisponível';
+      else if(d) texto=new Intl.DateTimeFormat('pt-BR',{timeZone:'America/Sao_Paulo',dateStyle:'short',timeStyle:'short'}).format(new Date(d));
+      return '<small style="display:block;margin-top:5px;color:#475569;font-weight:normal">'+texto+'</small>';
+  }
+
   function renderizarGerencial() {
       const mesRef = document.getElementById('filtro-mes').value;
       document.getElementById('gerencial-competencia-label').innerText = `Competência: ${formatarMesAno(mesRef)}`;
@@ -3235,6 +3267,18 @@ function valorNaCompetencia(c, mes, campo) {
           if (tbodyFluxo) tbodyFluxo.innerHTML = '<tr><td colspan="6" style="text-align:center; padding: 20px; color: #64748b;">Nenhum contrato ativo cadastrado.</td></tr>';
       }
 
+      const horarios=new Map(), concluidos=new Set();
+      for (const c of ativos) {
+          let cob={},rep={};
+          try {cob=JSON.parse(c.status_cobranca || '{}');rep=JSON.parse(c.status_repasse || '{}');} catch {}
+          if(rep[mesRef]==='recebida') concluidos.add(c);
+          if(cob[mesRef]==='recebida' || rep[mesRef]==='recebida') horarios.set(c,datasContrato(c,mesRef));
+      }
+      function ordem(c) {
+          const d=horarios.get(c)?.repasse;
+          return d ? Date.parse(d.length===10?d+'T00:00:00-03:00':d) : -Infinity;
+      }
+      ativos.sort((a,b)=>Number(concluidos.has(b))-Number(concluidos.has(a)) || ordem(b)-ordem(a) || 0);
       ativos.forEach(c => {
           const v = getVariaveisMes(c, mesRef);
           let pAlug = parseMoedaToFloat(v.alugProp);
@@ -3279,6 +3323,7 @@ function valorNaCompetencia(c, mes, campo) {
           if (cobStatus === 'aguardando_asaas') badgeCob = `<span style="background:#fef08a; color:#a16207; padding:4px 8px; border-radius:4px; font-size:0.75rem; font-weight:bold;">⏳ Link Gerado (Asaas)</span>`;
           if (cobStatus === 'recebida') badgeCob = `<span style="background:#dcfce7; color:#166534; padding:4px 8px; border-radius:4px; font-size:0.75rem; font-weight:bold;">✅ Pago pelo Inquilino</span>`;
 
+if(cobStatus==='recebida') badgeCob+=legendaData(horarios.get(c),'pagamento');
 if(cobStatus==='transportada'){
     totalProp-=valProprietario;totalMIC-=valMIC;totalCond-=valCondominioPix;
     if(tbodyFluxo) {
@@ -3306,6 +3351,7 @@ let stCondIcon = (repStatus === 'recebida' || sR[`${mesRef}_cond`] === 'pago') ?
 let badgeRep = `
 <div style="background:${bgGeral}; color:${corGeral}; padding:4px; border-radius:4px; font-size:0.75rem; font-weight:bold; margin-bottom: 6px;">
     ${iconeRep} ${repGeralStatus}
+    ${repStatus==='recebida'?legendaData(horarios.get(c),'repasse'):''}
 </div>
 <div style="text-align: left; font-size: 0.7rem; line-height: 1.4; color: #475569; background: #f8fafc; padding: 4px; border: 1px solid #e2e8f0; border-radius: 4px;">
     <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin:0;"><span style="flex:1;">${stPropIcon} Proprietário:</span> <strong>${fmtMoeda(valProprietario)}</strong> ${botaoWhatsAppRecebedor(c,mesRef,'prop',valProprietario)}</div>
