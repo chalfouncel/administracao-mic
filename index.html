@@ -2885,105 +2885,56 @@ function valorNaCompetencia(c, mes, campo) {
     emitidas.forEach(mostrarCobrancaEmitida);
   }
 
+  let filaDoPainel = new Map();
   const repassesEmCurso = new Map();
-  function realizarTransferencias(idReg, alertSuccess = true) {
-      const mesRef = document.getElementById('filtro-mes').value;
-      const chave = String(idReg)+'|'+mesRef;
-      if (repassesEmCurso.has(chave)) return repassesEmCurso.get(chave);
-      // Adia o início para registrar a trava antes de qualquer chamada ou renderização.
-      const tarefa = Promise.resolve().then(async () => {
-          const nomes = {prop:'proprietário',mic:'M&IC',cond:'condomínio'};
-          const atualizarBotao = texto => {
-              if (document.getElementById('filtro-mes').value !== mesRef) return;
-              const btn = document.getElementById(`btn-transf-${idReg}`);
-              if (btn) { btn.innerText=texto; btn.disabled=true; }
-          };
-          try {
-              for (let tentativa=0; tentativa<24; tentativa++) {
-                  atualizarBotao('Processando repasse…');
-                  const res = await fetch('/api/transfer', {
-                      method:'POST',
-                      headers:{Authorization:'Bearer '+(getLocalSession()?.access_token || ''),'Content-Type':'application/json'},
-                      body:JSON.stringify({idReg,mesRef}),
-                      signal:AbortSignal.timeout(25000)
-                  });
-                  const data = await res.json();
-                  const contrato = contratosDB.find(x=>String(x.id || x._tempId)===String(idReg));
-                  if (contrato && data.statusRepasse) contrato.status_repasse=JSON.stringify(data.statusRepasse);
-                  if (res.ok && data.success && data.statusRepasse?.[mesRef]==='recebida') {
-                      repassesEmCurso.delete(chave);
-                      atualizarInterfaceGeral();
-                      if (alertSuccess) alert('Transferências automáticas concluídas!');
-                      return true;
-                  }
-                  if (res.status===202 && data.pending) {
-                      atualizarBotao('Aguardando '+(nomes[data.destino] || 'Asaas')+'…');
-                      if (tentativa<23) { await new Promise(resolve=>setTimeout(resolve,5000)); continue; }
-                      if (alertSuccess) alert('O Asaas ainda está processando. Os IDs estão salvos. Mantenha os pagamentos existentes e use o botão do card para retomar o acompanhamento mais tarde.');
-                      return false;
-                  }
-                  throw new Error(data.error || 'Resposta não confirmada. Confira o repasse antes de continuar.');
-              }
-          } catch (erro) {
-              const mensagem = erro.name==='TimeoutError' || erro.name==='AbortError' || erro instanceof TypeError
-                  ? 'A comunicação foi interrompida. O resultado pode estar pendente. Confira no Asaas antes de retomar; não faça PIX manual para repetir esta operação.'
-                  : erro.message;
-              if (!alertSuccess) throw new Error(mensagem);
-              alert(mensagem);
-              return false;
-          } finally {
-              repassesEmCurso.delete(chave);
-              atualizarInterfaceGeral();
-          }
-      });
-      repassesEmCurso.set(chave,tarefa);
-      return tarefa;
+  let consultandoFila = false;
+  async function lerFilaRepasse() {
+      const mes = document.getElementById('filtro-mes')?.value;
+      if (consultandoFila || !mes || !getLocalSession()?.access_token) return;
+      consultandoFila=true;
+      try {
+          const r=await supabaseFetchWithRefresh('/rest/v1/mic_fila_repasse?select=contrato,mes,estado,detalhe&mes=eq.'+encodeURIComponent(mes));
+          if (!r.ok) return;
+          const rows=await r.json();
+          if (mes!==document.getElementById('filtro-mes').value) return;
+          const atual=new Map(rows.map(row=>[row.contrato+'|'+row.mes,row]));
+          const mudou=JSON.stringify([...atual])!==JSON.stringify([...filaDoPainel]);
+          filaDoPainel=atual;
+          if (mudou) await carregarImoveis(false);
+      } catch { /* Nova consulta na próxima atualização do painel. */ }
+      finally { consultandoFila=false; }
+  }
+  setInterval(()=>{if (!document.hidden) void lerFilaRepasse();},15000);
+
+  async function autorizarFila(ids,mes) {
+      const keys=ids.map(id=>id+'|'+mes);
+      if(keys.some(key=>repassesEmCurso.has(key))) return;
+      keys.forEach(key=>repassesEmCurso.set(key,true));
+      try {
+          atualizarInterfaceGeral();
+          const r=await supabaseFetchWithRefresh('/rest/v1/rpc/mic_autorizar_repasses',{
+              method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:ids.map(String),competencia:mes})
+          });
+          const data=await r.json();
+          if (!r.ok) throw Error(data.message || 'Falha ao registrar o lote.');
+          alert(data ? data+' imóvel(is) autorizado(s) para acompanhamento no servidor. Pode fechar a página.' : 'Nenhum repasse liberado nesta seleção.');
+      } catch(e) { alert('Confira a fila antes de continuar. '+e.message); }
+      finally { keys.forEach(key=>repassesEmCurso.delete(key)); await lerFilaRepasse(); atualizarInterfaceGeral(); }
+  }
+  function realizarTransferencias(id) {
+      return autorizarFila([id],document.getElementById('filtro-mes').value);
+  }
+  function transferirTodas() {
+      const mes=document.getElementById('filtro-mes').value;
+      const ids=contratosDB.filter(c=>{
+          const cob=JSON.parse(c.status_cobranca || '{}'), rep=JSON.parse(c.status_repasse || '{}');
+          return c.ativo==='SIM' && cob[mes]==='recebida' && !recebidoEmDinheiro(cob,mes) && rep[mes]!=='recebida'
+            && !filaDoPainel.has(String(c.id)+'|'+mes);
+      }).map(c=>c.id);
+      if (!ids.length) return alert('Nenhum novo repasse liberado para este mês.');
+      if (confirm('Autorizar o repasse de '+ids.length+' imóvel(is) para '+mes+'?')) return autorizarFila(ids,mes);
   }
 
-  async function transferirTodas() {
-    const mesRef = document.getElementById('filtro-mes').value;
-    const contratosParaTransferir = contratosDB.filter(c => {
-        if (c.ativo !== 'SIM') return false;
-        let sC = {}; try{ sC = JSON.parse(c.status_cobranca || '{}'); }catch(e){}
-        let sR = {}; try{ sR = JSON.parse(c.status_repasse || '{}'); }catch(e){}
-        return sC[mesRef] === 'recebida' && !recebidoEmDinheiro(sC, mesRef) && sR[mesRef] !== 'recebida';
-    });
-
-    if (contratosParaTransferir.length === 0) {
-        alert('Não há contratos aguardando transferência para este mês.');
-        return;
-    }
-
-    if (!confirm(`Deseja iniciar o repasse de ${contratosParaTransferir.length} imóvel(is) com intervalo de segurança de 2 segundos entre cada transação?`)) return;
-
-    let count = 0;
-    let erros = [];
-
-    for (let i = 0; i < contratosParaTransferir.length; i++) {
-        const c = contratosParaTransferir[i];
-        const idReg = c.id || c._tempId;
-
-        try {
-            const concluido = await realizarTransferencias(idReg, false);
-            if (concluido) count++;
-            else erros.push(`Imóvel ${c.endereco || idReg}: processamento pendente; acompanhe pelo card.`);
-        } catch (err) {
-            erros.push(`Imóvel ${c.endereco || idReg}: ${err.message}`);
-        }
-
-        if (i < contratosParaTransferir.length - 1) {
-            await new Promise(resolve => setTimeout(resolve, 2000));
-        }
-    }
-
-    if (count > 0) {
-        alert(`✅ ${count} de ${contratosParaTransferir.length} transferências executadas com sucesso no Asaas!`);
-    }
-    if (erros.length > 0) {
-        alert(`⚠️ Ocorreram erros em algumas transferências:\n\n` + erros.join('\n'));
-    }
-    atualizarInterfaceGeral();
-}
 
   function rateioDaCobranca(c,mesRef,totalReceitas) {
       const lMes=registroDoMes(c,mesRef);
@@ -3134,9 +3085,13 @@ function valorNaCompetencia(c, mes, campo) {
       let bgPainel = isRepasseFeito ? '#dcfce7' : '#f8fafc'; 
       let borderCor = isRepasseFeito ? '#22c55e' : '#cbd5e1'; 
       let acaoHtml = '';
+      const fila=filaDoPainel.get(String(idReg)+'|'+mesRef);
       const acompanhandoRepasse = repassesEmCurso.has(String(idReg)+'|'+mesRef);
       
-      if (acompanhandoRepasse) { acaoHtml='<div role="status" style="padding:12px;text-align:center;">Processando repasse. Aguarde a confirmação do Asaas…</div>'; } else if (situacaoMes(c,mesRef)==='transportada') { acaoHtml='Saldo transportado. Repasse na competência seguinte.'; } else if (!isCobrancaPaga) {
+      if (fila?.estado==='conferir' && !isRepasseFeito) {
+          const span=document.createElement('span'); span.textContent=fila.detalhe;
+          acaoHtml='<div role="status">Conferência necessária. '+span.innerHTML+'</div>';
+      } else if (acompanhandoRepasse || (!isRepasseFeito && ['aguardando','processando'].includes(fila?.estado))) { acaoHtml='<div role="status" style="padding:12px;text-align:center;">Processando repasse. Aguarde a confirmação do Asaas…</div>'; } else if (situacaoMes(c,mesRef)==='transportada') { acaoHtml='Saldo transportado. Repasse na competência seguinte.'; } else if (!isCobrancaPaga) {
           acaoHtml = `<div style="text-align:center; padding:10px; color:#a16207; background:#fef9c3; border-radius:6px; font-size:0.8rem;">⏳ Aguardando Inquilino pagar no Asaas para liberar repasse.</div>`;
       } else if (isCobrancaPaga && !isRepasseFeito) {
           acaoHtml = `<button id="btn-transf-${idReg}" class="btn btn-gold" style="width:100%; padding: 12px; font-size: 0.9rem;" onclick="realizarTransferencias('${idReg}')">${['prop','mic','cond'].some(tipo => statusRep[mesRef+'_'+tipo] === 'enviado') ? 'Acompanhar e continuar repasse' : '💸 Realizar Transferências Automáticas'}</button>`;
