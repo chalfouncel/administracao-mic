@@ -1,3 +1,63 @@
+async function datasDoGerencial(c,estado,mes,ref,key) {
+    async function consultar(caminho) {
+        const r=await fetch('https://api.asaas.com/v3/'+caminho,{
+            headers:{access_token:key},signal:AbortSignal.timeout(8000)
+        });
+        if (!r.ok) throw Error('Consulta indisponível.');
+        return r.json();
+    }
+    function dataAsaas(valor) {
+        if (typeof valor!=='string') return null;
+        if (/^\d{4}-\d{2}-\d{2}$/.test(valor)) return valor;
+        const m=/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d+)?)(Z|[+-]\d{2}:\d{2})?$/.exec(valor);
+        if (!m) return null;
+        const t=Date.parse(m[1]+'T'+m[2]+(m[3]||'-03:00'));
+        return Number.isFinite(t)?new Date(t).toISOString():null;
+    }
+    async function pagamento() {
+        if (estado[mes]!=='recebida') return null;
+        const id=estado[mes+'_fatura_id'];
+        const paga=p=>p && !p.deleted && p.externalReference===ref && ['RECEIVED','CONFIRMED','RECEIVED_IN_CASH'].includes(p.status);
+        let f;
+        if (id) { f=await consultar('payments/'+encodeURIComponent(id)); if(f.id!==id) return null; }
+        else {
+            const lista=await consultar('payments?externalReference='+encodeURIComponent(ref));
+            const pagas=lista.data.filter(paga);
+            if(lista.hasMore || pagas.length!==1) return null;
+            f=pagas[0];
+        }
+        if (!paga(f)) return null;
+        const dia=dataAsaas(f.clientPaymentDate || f.paymentDate);
+        if (f.pixTransaction) {
+            try {
+                const pix=await consultar('pix/transactions/'+encodeURIComponent(f.pixTransaction));
+                if (pix.id===f.pixTransaction && dataAsaas(pix.effectiveDate)) return dataAsaas(pix.effectiveDate);
+            } catch { /* A data da cobrança ainda é válida sem a hora do Pix. */ }
+        }
+        return dia;
+    }
+    async function ultimoRepasse() {
+        const rep=JSON.parse(c.status_repasse || '{}');
+        if(rep[mes]!=='recebida') return null;
+        const tipos=['prop','mic','cond'].map(t=>mes+'_'+t).filter(k=>rep[k]==='pago' || rep[k+'_asaas_id']);
+        if(!tipos.length || tipos.some(k=>!rep[k+'_asaas_id'])) return null;
+        const datas=await Promise.all(tipos.map(async k=>{
+            const id=rep[k+'_asaas_id'];
+            const t=await consultar('transfers/'+encodeURIComponent(id));
+            return t.id===id && t.status==='DONE'?dataAsaas(t.effectiveDate):null;
+        }));
+        if(datas.some(d=>!d)) return null;
+        const diaRJ=d=>d.length===10?d:new Date(Date.parse(d)-10800000).toISOString().slice(0,10);
+        const dia=datas.map(diaRJ).sort().pop();
+        const finais=datas.filter(d=>diaRJ(d)===dia);
+        return finais.includes(dia)?dia:finais.sort().pop();
+    }
+    const [pagamentoEm,repasseEm]=await Promise.allSettled([pagamento(),ultimoRepasse()]);
+    return {pagamento:pagamentoEm.value || null,repasse:repasseEm.value || null,
+        incompleto:pagamentoEm.status==='rejected'||repasseEm.status==='rejected'};
+}
+
+
 export default async function handler(req, res) {
     // Mantém a sua proteção original de origem, agora incluindo seu domínio
     const origin = req.headers.origin || req.headers.referer || '';
@@ -5,9 +65,10 @@ export default async function handler(req, res) {
         return res.status(403).json({ error: "Acesso bloqueado. Origem não autorizada." });
     }
 
-    if (req.method !== 'POST') return res.status(405).json({ error: 'Método não permitido' });
+    const leituraDatas=req.method==='GET' && req.query?.acao==='datas_gerencial';
+    if (!leituraDatas && req.method !== 'POST') return res.status(405).json({ error: 'Método não permitido' });
 
-    const { nomeInquilino, cpfInquilino, emailInquilino, valor, vencimento, descricao, externalReference, reciboBase64 } = req.body;
+    const { nomeInquilino, cpfInquilino, emailInquilino, valor, vencimento, descricao, externalReference, reciboBase64 } = leituraDatas ? req.query : req.body;
     
     const API_KEY = process.env.ASAAS_API_KEY; 
     const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_KEY;
@@ -29,13 +90,17 @@ export default async function handler(req, res) {
             return res.status(403).json({error:'Conclua a autenticação em duas etapas.'});
         const tabela = SUPABASE_URL+'/rest/v1/locacoes';
         const headers={apikey:SUPABASE_KEY,Authorization:'Bearer '+SUPABASE_KEY,'Content-Type':'application/json',Prefer:'return=representation'};
-        const leitura=await fetch(tabela+'?id=eq.'+id+'&select=id,user_email,status_cobranca,historico_reajuste',{headers});
+        const leitura=await fetch(tabela+'?id=eq.'+id+'&select=id,user_email,status_cobranca,status_repasse,historico_reajuste',{headers});
         if (!leitura.ok) throw Error('Falha ao ler locação.');
         const [c]=await leitura.json();
         if (!c) return res.status(404).json({error:'Locação não encontrada.'});
         if (c.user_email?.toLowerCase() !== usuario.email.toLowerCase()) return res.status(403).json({error:'Acesso restrito ao responsável por esta locação.'});
         const estado=JSON.parse(c.status_cobranca ?? '{}');
         if (!estado || Array.isArray(estado) || typeof estado!=='object') throw Error('Histórico inválido.');
+        if (leituraDatas) {
+            res.setHeader('Cache-Control','private, no-store');
+            return res.status(200).json(await datasDoGerencial(c,estado,mes,externalReference,API_KEY));
+        }
         // O recibo original é identificado pela locação, competência e link da emissão.
         if (req.body.acao === 'ler_recibo') {
             const link = estado[mes+'_url'];
