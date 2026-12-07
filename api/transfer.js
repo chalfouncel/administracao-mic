@@ -1,3 +1,4 @@
+const PIX_MIC = "chalfouncorretor@gmail.com";
 function registrosReajuste(c) {
     return String(c.historico_reajuste || '').split('\n').filter(linha => linha.startsWith('IGPM_V1 '))
         .map(linha => JSON.parse(linha.slice(8)));
@@ -299,7 +300,7 @@ async function processarContrato(job,res) {
 
         const destinos = [
             ['prop',valProprietario,c.pix_proprietario,c.titular_pix || c.proprietario,'Repasse M&IC '+mesRef+' - '+c.inquilino],
-            ['mic',valMIC,'chalfouncorretor@gmail.com','M&IC Corretores','Taxa Adm + Seguro '+mesRef+' - '+c.inquilino],
+            ['mic',valMIC,PIX_MIC,'M&IC Corretores','Taxa Adm + Seguro '+mesRef+' - '+c.inquilino],
             ['cond',valCondominioPix,c.pix_condominio,'Condomínio','Condomínio M&IC '+mesRef+' - '+c.id]
         ];
         for (const [tipo,valor,chave] of destinos) {
@@ -312,6 +313,7 @@ async function processarContrato(job,res) {
         }
         for (const [tipo,valor,chave,titular,descricao] of destinos) {
             const campo=mesRef+'_'+tipo;
+            if (tipo==='mic' && job.lote_id && !['pago','enviado'].includes(statusRepasse[campo])) continue;
             if (valor===0 || statusRepasse[campo]==='pago') continue;
             if (statusRepasse[campo]==='enviado') {
                 const idAnterior=statusRepasse[campo+'_asaas_id'];
@@ -349,6 +351,9 @@ async function processarContrato(job,res) {
             await gravar();
             if (statusRepasse[campo]==='enviado') return res.status(202).json({pending:true,message:'Ordem recebida. Acompanhando a confirmação do Asaas.',destino:tipo,statusRepasse});
         }
+        if (job.lote_id && valMIC>0 && statusRepasse[mesRef+'_mic']!=='pago') {
+            return res.status(202).json({parcela:Math.round(valMIC*100),statusRepasse});
+        }
         statusRepasse[mesRef]='recebida';
         delete statusRepasse[mesRef+'_erro'];
         await gravar();
@@ -367,8 +372,53 @@ async function filaRequest(path, method, body) {
         body:JSON.stringify(body)
     });
     if (!response.ok) throw Error('Falha ao acessar a fila: HTTP '+response.status);
-    return response.json();
+    const texto=await response.text();
+    return texto?JSON.parse(texto):null;
 }
+
+async function processarTaxaColetiva() {
+    const lote = await filaRequest('/rpc/mic_reservar_taxa_lote','POST',{});
+    if (!lote) return {disponivel:false};
+    const referencia = 'mic-lote-'+lote.id;
+    const chaveMic = PIX_MIC;
+    const headers = {access_token:process.env.ASAAS_API_KEY,'Content-Type':'application/json'};
+    const url='https://api.asaas.com/v3/transfers';
+    async function registrar(resultado,identificador,mensagem='') {
+        await filaRequest('/rpc/mic_resultado_taxa_lote','POST',{
+            lote:lote.id,token:lote.reserva,resultado,identificador,mensagem
+        });
+        return {estado:resultado,lote:lote.id};
+    }
+    const emitir=lote.tarefa==='emitir';
+    let ordem;
+    try {
+        const centavos=Number(lote.total_centavos);
+        if (!Number.isSafeInteger(centavos) || centavos<=0) throw Error('Total inválido.');
+        const opcoes=emitir ? {
+            method:'POST', headers, signal:AbortSignal.timeout(16000),
+            body:JSON.stringify({operationType:'PIX',value:centavos/100,pixAddressKey:chaveMic,pixAddressKeyType:'EMAIL',
+                description:'Taxas M&IC '+lote.mes+' · lote '+lote.id,externalReference:referencia})
+        } : {headers,signal:AbortSignal.timeout(16000)};
+        const r=await fetch(emitir?url:url+'/'+encodeURIComponent(lote.asaas_id),opcoes);
+        if (!emitir && (r.status>=500 || r.status===429)) return {estado:'consulta_pendente'};
+        const dados=await r.json();
+        if (!r.ok || dados.errors) throw Error(dados.errors?.[0]?.description || 'Erro HTTP '+r.status);
+        if (!dados.id || dados.externalReference!==referencia || Math.round(dados.value*100)!==centavos ||
+            (!emitir && dados.id!==lote.asaas_id) ||
+            (dados.bankAccount?.pixAddressKey && dados.bankAccount.pixAddressKey.toLowerCase()!==chaveMic))
+            throw Error('Identificação, destino ou valor divergente. Confira no Asaas.');
+        ordem=dados;
+    } catch(e) {
+        if (!emitir && (e.name==='TimeoutError' || e.name==='AbortError' || e instanceof TypeError))
+            return {estado:'consulta_pendente'};
+        return registrar('conferir',null,e.message);
+    }
+    if (['FAILED','CANCELLED','BLOCKED'].includes(ordem.status))
+        return registrar('conferir',null,'Ordem '+ordem.id+' em '+ordem.status+'.');
+    // Mesmo se o POST retornar DONE, grave o ID antes da confirmação independente via GET.
+    return registrar(!emitir && ordem.status==='DONE'?'pago':'enviado',ordem.id);
+}
+
 
 export default async function handler(req,res) {
     if (req.method !== 'POST') return res.status(405).json({error:'Método inválido.'});
@@ -378,7 +428,7 @@ export default async function handler(req,res) {
         return res.status(403).json({error:'Autorização inválida.'});
     try {
         const [job]=await filaRequest('/rpc/mic_reservar_repasse','POST',{});
-        if (!job) return res.status(200).json({disponivel:false});
+        if (!job) return res.status(200).json(await processarTaxaColetiva());
         let code, result;
         const resposta={status(n){code=n;return this},json(data){result=data}};
         await processarContrato(job,resposta);
@@ -388,10 +438,13 @@ export default async function handler(req,res) {
         const estado=done?'concluido':aguardar?'aguardando':'conferir';
         const patch={estado,falhas,reserva:null,detalhe:done?'':String(result?.error || result?.message || 'Conferir repasse.').slice(0,700),
             proxima:new Date(Date.now()+60000).toISOString()};
+        if (job.lote_id && code===202 && Number.isSafeInteger(result?.parcela) && result.parcela>0) {
+            Object.assign(patch,{estado:'taxa_pronta',parcela_centavos:result.parcela,repasse_validado:result.statusRepasse,detalhe:'Aguardando o Pix coletivo da M&IC.'});
+        }
         const query=new URLSearchParams({contrato:'eq.'+job.contrato,mes:'eq.'+job.mes,reserva:'eq.'+job.reserva,select:'contrato'});
         const updated=await filaRequest('/mic_fila_repasse?'+query,'PATCH',patch);
         if (updated.length!==1) throw Error('Reserva da fila alterada.');
-        return res.status(200).json({estado});
+        return res.status(200).json({estado:patch.estado});
     } catch (e) { return res.status(503).json({error:e.message}); }
 }
 
