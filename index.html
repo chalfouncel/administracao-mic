@@ -2385,6 +2385,9 @@ function valorNaCompetencia(c, mes, campo) {
           const largura = 820, margem = 54, area = largura - margem * 2;
           const linhas = [];
           const partes = texto.trim().split(/\r?\n/);
+          const bemVindo=partes.findIndex(linha=>/^Olá(?:[!,]|$)/i.test(linha.trim()));
+          if (bemVindo>=0) partes[bemVindo]=partes[bemVindo].replace(/^Olá/i,saudacaoWhatsApp().slice(0,-1));
+          else partes.splice(1,0,'',saudacaoWhatsApp());
           const cobranca = partes[0]?.trim() === '*COBRANÇA DE ALUGUEL*';
           if (cobranca) {
               const acesso = partes.findIndex(parte => parte.trim().endsWith('*ACESSE A FATURA PARA PAGAR*'));
@@ -2547,12 +2550,17 @@ function valorNaCompetencia(c, mes, campo) {
   compartilharCartao.onclick = async () => {
       if (!arquivoCartao) return;
       const versao = versaoCartao;
-      try { await navigator.share({files:[arquivoCartao]}); }
+      try { await navigator.share({files:[arquivoCartao],text:new URL(enderecoConversaCartao(itensCartao[seletorCartao.selectedIndex].url)).searchParams.get('text')}); }
       catch (erro) {
           if (versao === versaoCartao && erro.name !== 'AbortError')
               instrucaoCartao.textContent = 'Compartilhamento indisponível. Copie ou salve o cartão para anexar.';
       }
   };
+  function saudacaoWhatsApp(agora=new Date()) {
+      const hora=Number(new Intl.DateTimeFormat('pt-BR',{timeZone:'America/Sao_Paulo',hour:'2-digit',hourCycle:'h23'}).format(agora));
+      if (hora<5 || hora>=18) return 'Boa noite!';
+      return hora<12 ? 'Bom dia!' : 'Boa tarde!';
+  }
   function enderecoConversaCartao(url) {
       const conversa = new URL(url);
       const mensagem = conversa.searchParams.get('text') || '';
@@ -2569,7 +2577,8 @@ function valorNaCompetencia(c, mes, campo) {
               conversa.searchParams.set('text', 'Link para pagamento no Asaas:\n' + fatura.href);
           }
       }
-      if (!conversa.searchParams.get('phone') && !conversa.searchParams.has('text')) return 'https://web.whatsapp.com/';
+      const complemento=conversa.searchParams.get('text');
+      conversa.searchParams.set('text',[saudacaoWhatsApp(),complemento].filter(Boolean).join('\n\n'));
       return conversa.href;
   }
 
@@ -2906,13 +2915,13 @@ function valorNaCompetencia(c, mes, campo) {
   }
   setInterval(()=>{if (!document.hidden) void lerFilaRepasse();},15000);
 
-  async function autorizarFila(ids,mes) {
+  async function autorizarFila(ids,mes,coletivo=false) {
       const keys=ids.map(id=>id+'|'+mes);
       if(keys.some(key=>repassesEmCurso.has(key))) return;
       keys.forEach(key=>repassesEmCurso.set(key,true));
       try {
           atualizarInterfaceGeral();
-          const r=await supabaseFetchWithRefresh('/rest/v1/rpc/mic_autorizar_repasses',{
+          const r=await supabaseFetchWithRefresh(coletivo?'/rest/v1/rpc/mic_autorizar_lote':'/rest/v1/rpc/mic_autorizar_repasses',{
               method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:ids.map(String),competencia:mes})
           });
           const data=await r.json();
@@ -2932,7 +2941,7 @@ function valorNaCompetencia(c, mes, campo) {
             && !filaDoPainel.has(String(c.id)+'|'+mes);
       }).map(c=>c.id);
       if (!ids.length) return alert('Nenhum novo repasse liberado para este mês.');
-      if (confirm('Autorizar o repasse de '+ids.length+' imóvel(is) para '+mes+'?')) return autorizarFila(ids,mes);
+      if (confirm('Autorizar o repasse de '+ids.length+' imóvel(is) para '+mes+' com um Pix coletivo das taxas da M&IC?')) return autorizarFila(ids,mes,true);
   }
 
 
@@ -3043,6 +3052,7 @@ function valorNaCompetencia(c, mes, campo) {
       let statusCob = {}; try { statusCob = JSON.parse(c.status_cobranca || '{}'); } catch(e) {}
       let statusRep = {}; try { statusRep = JSON.parse(c.status_repasse || '{}'); } catch(e) {} 
       
+      if (statusRep[mesRef+'_mic_lote']) valMIC=statusRep[mesRef+'_mic_centavos']/100;
       if (recebidoEmDinheiro(statusCob, mesRef) && statusRep[mesRef] !== 'recebida') {
           const card = document.createElement('div');
           card.className = 'card';
@@ -3091,6 +3101,8 @@ function valorNaCompetencia(c, mes, campo) {
       if (fila?.estado==='conferir' && !isRepasseFeito) {
           const span=document.createElement('span'); span.textContent=fila.detalhe;
           acaoHtml='<div role="status">Conferência necessária. '+span.innerHTML+'</div>';
+      } else if (!isRepasseFeito && ['taxa_pronta','taxa_reservada'].includes(fila?.estado)) {
+          acaoHtml='<div role="status" style="padding:12px;text-align:center">Aguardando o Pix coletivo da M&IC.</div>';
       } else if (acompanhandoRepasse || (!isRepasseFeito && ['aguardando','processando'].includes(fila?.estado))) { acaoHtml='<div role="status" style="padding:12px;text-align:center;">Processando repasse. Aguarde a confirmação do Asaas…</div>'; } else if (situacaoMes(c,mesRef)==='transportada') { acaoHtml='Saldo transportado. Repasse na competência seguinte.'; } else if (!isCobrancaPaga) {
           acaoHtml = `<div style="text-align:center; padding:10px; color:#a16207; background:#fef9c3; border-radius:6px; font-size:0.8rem;">⏳ Aguardando Inquilino pagar no Asaas para liberar repasse.</div>`;
       } else if (isCobrancaPaga && !isRepasseFeito) {
@@ -3306,6 +3318,9 @@ function valorNaCompetencia(c, mes, campo) {
          const dividido=rateioDaCobranca(c,mesRef,baseTotal);
          if(dividido) [valProprietario,valMIC,valCondominioPix]=dividido;
           
+          let registroMIC={};
+          try {registroMIC=JSON.parse(c.status_repasse || '{}');} catch {}
+          if (registroMIC[mesRef+'_mic_lote']) valMIC=registroMIC[mesRef+'_mic_centavos']/100;
           totalProp += valProprietario;
           totalMIC += valMIC;
           totalCond += valCondominioPix;
