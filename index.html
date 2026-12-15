@@ -427,6 +427,7 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
     <button class="tab-btn" onclick="setTab('resumo_cobranca', this)">💬 Cobrança</button>
     <button class="tab-btn" onclick="setTab('repasse', this)">💸 Repasse</button>
     <button class="tab-btn" onclick="setTab('resumo_gerencial', this)">📈 Gerencial</button>
+      <button class="tab-btn" onclick="setTab('boletos',this)">Condomínios a Pagar</button>
   </div>
 
   <!-- ABA: RESUMO DO CONTRATO -->
@@ -525,7 +526,7 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
              <label>Repassar Condomínio p/ Proprietário?</label>
              <select id="regraCond" onchange="togglePixCond()">
                 <option value="S">SIM (Repassar ao Proprietário)</option>
-                <option value="N">NÃO (Pagar direto ao Condomínio/Síndico)</option>
+                <option value="N">NÃO (Pagar direto ao Condomínio/Síndico)</option><option value="B">RETER • M&amp;IC paga o boleto</option>
              </select>
           </div>
           <div id="divPixCond" style="display:none;">
@@ -619,8 +620,23 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
     </div>
   </div>
 
-  <!-- ABA: GERENCIAL REFORMULADA -->
-  <div id="tab-resumo_gerencial" class="tab-content">
+  <style>
+.cond-linha{display:grid;grid-template-columns:2fr 1fr 1.6fr 1fr;gap:18px;align-items:center;border-top:1px solid #dce4e1;padding:18px 0;font-size:14px}
+.cond-linha small,#cond-modal label{display:block;margin-top:6px;color:#52646a}
+.cond-linha button:disabled{opacity:.55;cursor:not-allowed}
+#cond-modal{width:min(460px,94vw);max-height:90vh;overflow:auto;margin:auto;border:1px solid #c6d4ce;padding:24px;border-radius:16px;color:#162f29}
+#cond-modal::backdrop{background:#112a2680}
+#cond-modal h3{margin-right:74px} #cond-modal p,#cond-modal hr{margin:14px 0;font-size:14px}
+#cond-modal input{display:block;width:100%;padding:10px;border:1px solid #becdc6;border-radius:6px;margin:5px 0 12px}
+@media(max-width:740px){.cond-linha{grid-template-columns:1fr;gap:10px}}
+</style>
+<div id="tab-boletos" class="tab-content"><div class="card">
+<button class="btn btn-gold" style="float:right" onclick="carregarImoveis(false).then(buscarCond)">Atualizar</button>
+<h2>Condomínios a Pagar</h2><p style="margin:12px 0 20px">O pagamento exige aluguel recebido no Asaas e sua autorização. A reserva é controlada pelo painel.</p>
+<div id="cond-lista" aria-live="polite"></div></div></div>
+<dialog id="cond-modal"></dialog>
+<!-- ABA: GERENCIAL REFORMULADA -->
+  <div id="tab-resumo_gerencial" class="tab-content"><p id="cond-metrica" style="padding:12px;color:#185744;font-weight:bold" aria-live="polite"></p>
       <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 16px;">
           <div class="gerencial-metric" style="padding: 16px;">
               <h3 style="font-size: 12px; margin-bottom: 8px;">Contratos Ativos</h3>
@@ -1073,6 +1089,135 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
     checkSession();
   });
 
+const condHtml=x=>String(x??'').replace(/[&<>"']/g,k=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[k]));
+const mesCond=()=>document.getElementById('filtro-mes').value;
+const diaCond=()=>new Intl.DateTimeFormat('sv-SE',{timeZone:'America/Sao_Paulo'}).format(new Date());
+const dinheiroCond=n=>fmtMoeda(n/100);
+let reservasCond=new Map(), versaoCond=0;
+const registroCond=(c,m)=>registroDoMes(c,m).boleto_cond;
+const chaveCond=(c,m)=>String(c.id)+'|'+m;
+function estadoCond(c,m){
+ const r=reservasCond.get(chaveCond(c,m)),b=registroCond(c,m);
+ if(!b)return 'Cadastrar boleto';
+ if(r?.estado==='pago')return 'Pago';
+ if(r?.estado==='conferir')return 'Conferir no Asaas • não repetir';
+ if(['enviando','pendente'].includes(r?.estado))return 'Aguardando confirmação';
+ const s=JSON.parse(c.status_cobranca||'{}');
+ if(s[m]!=='recebida'||!s[m+'_fatura_id']||s[m+'_revisao']||s[m+'_dinheiro_id']===s[m+'_fatura_id'])return 'Bloqueado • aluguel não recebido no Asaas';
+ if(b.vencimento<diaCond())return 'Vencido • conferir encargos';
+ return r?.estado==='reservado'?'Reservado':'Bloqueado • reserva não localizada';
+}
+async function buscarCond(){
+ const v=++versaoCond,m=mesCond();
+ try{
+ const res=await supabaseFetchWithRefresh('/rest/v1/mic_boletos_cond?select=contrato,mes,total,extra,vencimento,estado,comprovante&mes=eq.'+encodeURIComponent(m));
+ if(!res.ok)throw Error('Não foi possível consultar os boletos.');
+ const rows=await res.json();
+ if(v!==versaoCond||mesCond()!==m)return;
+ reservasCond=new Map(rows.map(r=>[r.contrato+'|'+m,r]));
+ document.getElementById('cond-metrica').textContent='Condomínios reservados nesta competência • '+dinheiroCond(rows.reduce((s,r)=>s+(r.estado==='pago'?0:Number(r.total)),0));
+ }catch(e){if(v!==versaoCond)return;reservasCond.clear();document.getElementById('cond-metrica').textContent='Reservas indisponíveis. Atualize antes de prosseguir.';}
+ if(document.getElementById('tab-boletos').classList.contains('active'))listarCond();
+ if(document.getElementById('tab-resumo_gerencial').classList.contains('active')) renderizarGerencial();
+ if(document.getElementById('tab-repasse').classList.contains('active')) gerarTextosRepasse();
+}
+function listarCond(){
+ const m=mesCond(), lista=document.getElementById('cond-lista');
+ lista.innerHTML=contratosDB.map((c,i)=>({c,i,b:registroCond(c,m)})).filter(({c,b})=>b||c.cond_boleto&&c.ativo==='SIM')
+ .sort((a,b)=>(a.b?.vencimento||'').localeCompare(b.b?.vencimento||'')).map(({c,i,b})=>{
+ const r=reservasCond.get(chaveCond(c,m)),nome=estadoCond(c,m),ok=nome==='Reservado';
+ const recibo=r?.comprovante;
+ return `<article class="cond-linha"><div><strong>${condHtml(c.endereco)}</strong><small>${condHtml(c.proprietario)}</small></div>
+ <div><strong>${b?dinheiroCond(b.total):'—'}</strong><small>${b?'Vence em '+condHtml(b.vencimento.split('-').reverse().join('/')):'Sem lançamento'}</small></div>
+ <div><strong style="color:${ok||nome==='Pago'?'#166534':'#993c17'}">${nome}</strong><small>${b?'Cota do proprietário '+dinheiroCond(b.extra):''}</small></div>
+ <div>${!b?'<button class="btn btn-gold" onclick="editarCond('+i+')">Cadastrar</button>':recibo&&/^https:\/\/(?:[\w-]+\.)*asaas\.com\//i.test(recibo)?'<a target="_blank" rel="noopener" href="'+condHtml(recibo)+'">Ver comprovante</a>':nome==='Pago'?'Comprovante no Asaas':'<button class="btn btn-gold" '+(ok?'':'disabled')+' onclick="conferirCond('+i+')">Conferir boleto</button>'}</div></article>`;
+ }).join('')||'<p>Nenhum condomínio por boleto nesta competência.</p>';
+}
+function painelCond(c,m,html){
+ const d=document.getElementById('cond-modal');
+ d.innerHTML='<form method="dialog"><button class="btn" style="float:right">Fechar</button></form><h3>'+condHtml(c.endereco)+'</h3><p>'+formatarMesAno(m)+'</p>'+html+'<p id="cond-aviso" role="alert" style="color:#9a3412"></p>';
+ if(!d.open)d.showModal(); return d;
+}
+function editarCond(i){
+ const c=contratosDB[i],m=mesCond(),b=registroCond(c,m),s=JSON.parse(c.status_cobranca||'{}'),v=getVariaveisMes(c,m);
+ if(s[m+'_fatura_id']||s[m+'_emissao']||['recebida','aguardando_asaas','transportada'].includes(s[m]))return alert('Cobrança já emitida. Os dados deste mês estão bloqueados.');
+ if(registroDoMes(c,m).transporte_recebido || parseMoedaToFloat(v.condProp)>0)return alert('Confira o saldo transportado ou o valor proporcional antes de configurar o boleto integral.');
+ const d=painelCond(c,m,`<label>Total do boleto (R$)<input id="cond-bruto" inputmode="numeric" value="${b?formatadorStr(b.total/100):''}"></label>
+ <label>Cota extra do proprietário (R$)<input id="cond-extra" inputmode="numeric" value="${b?formatadorStr(b.extra/100):'0,00'}"></label>
+ <label>Vencimento do condomínio<input id="cond-data" type="date" value="${b?condHtml(b.vencimento):''}"></label>
+ <p id="cond-net"></p><p>Não repita a cota em Desconto. O condomínio do mês será substituído pelo valor do inquilino.</p>
+ <button class="btn btn-gold" id="cond-save">Salvar nesta competência</button>`);
+ const [bruto,extra,venc]=d.querySelectorAll('input'),botao=d.querySelector('#cond-save');
+ function valores(){
+ const t=Math.round(parseMoedaToFloat(bruto.value)*100),e=Math.round(parseMoedaToFloat(extra.value)*100);
+ d.querySelector('#cond-net').textContent='Condomínio do inquilino • '+dinheiroCond(t-e);
+ return {total:t,extra:e,vencimento:venc.value};
+ }
+ for(const campo of [bruto,extra])campo.oninput=()=>{formatarMoedaInput(campo);valores()};valores();
+ botao.onclick=async()=>{
+ const obj=valores();
+ if(!obj.vencimento||obj.total<=0||obj.extra<0||obj.extra>obj.total||mesCond()!==m||!c.id)return alert('Confira competência, valores e vencimento.');
+ if(parseMoedaToFloat(v.desconto)>0&&!confirm('Já existe um desconto neste mês. Confirma que ele é independente da cota extra?'))return;
+ botao.disabled=true;
+ try{
+ const all=JSON.parse(c.lancamentos_mensais||'{}'),l=all[m]||={};
+ Object.assign(l,{cond_mes:((obj.total-obj.extra)/100).toFixed(2).replace('.',','),cond_prop:'Não',boleto_cond:obj});
+ const novo=JSON.stringify(all);
+ const filtro=new URLSearchParams({id:'eq.'+c.id,lancamentos_mensais:c.lancamentos_mensais==null?'is.null':'eq.'+c.lancamentos_mensais,select:'id'});
+ const res=await supabaseFetchWithRefresh('/rest/v1/locacoes?'+filtro,{method:'PATCH',headers:{'Content-Type':'application/json',Prefer:'return=representation'},body:JSON.stringify({lancamentos_mensais:novo})});
+ if(!res.ok||(await res.json()).length!==1)throw Error('Não foi possível salvar. Atualize a página e confira a cobrança.');
+ c.lancamentos_mensais=novo;d.close();atualizarInterfaceGeral();
+ }catch(err){alert(err.message)}finally{botao.disabled=false}
+ };
+}
+function linhaDoPdf(texto){
+ const todos=new Set();
+ for(const m of texto.matchAll(/(?:^|[^0-9])(\d[\s.\-]*){46}\d(?!\d)/g)){
+ const n=m[0].replace(/\D/g,'');if(n.length===47)todos.add(n);
+ }
+ if(todos.size!==1)throw Error('Não identifiquei uma linha única. Cole a linha digitável de 47 números.');
+ return [...todos][0];
+}
+async function lerPdfCond(file){
+ if(!file||file.size>12*1024*1024)throw Error('Escolha um PDF de até 12 MB.');
+ const pdf=await pdfjsLib.getDocument({data:await file.arrayBuffer(),isEvalSupported:false}).promise;
+ try{
+ const textos=[];
+ for(let i=1;i<=Math.min(pdf.numPages,8);i++)textos.push((await (await pdf.getPage(i)).getTextContent()).items.map(t=>t.str).join(' '));
+ return linhaDoPdf(textos.join('\n'));
+ }finally{await pdf.destroy()}
+}
+function conferirCond(i){
+ const c=contratosDB[i],m=mesCond(),b=registroCond(c,m);
+ if(estadoCond(c,m)!=='Reservado')return alert(estadoCond(c,m));
+ const d=painelCond(c,m,`<label>PDF do boleto com texto<input type="file" accept="application/pdf" id="cond-pdf"></label>
+ <label>Ou cole a linha digitável<input id="cond-linha" inputmode="numeric" autocomplete="off"></label>
+ <p>Reserva de ${dinheiroCond(b.total)} • vencimento em ${b.vencimento.split('-').reverse().join('/')}</p>
+ <button class="btn btn-gold" id="cond-prev">Consultar sem pagar</button><div id="cond-confirm"></div>`);
+ const inp=d.querySelector('#cond-linha'),msg=d.querySelector('#cond-aviso'),preview=d.querySelector('#cond-confirm'),btn=d.querySelector('#cond-prev'),file=d.querySelector('#cond-pdf');
+ inp.oninput=()=>preview.replaceChildren();
+ file.onchange=async()=>{preview.replaceChildren();inp.value='';try{inp.value=await lerPdfCond(file.files[0]);msg.textContent='Confira a linha extraída.'}catch(e){msg.textContent=e.message}};
+ async function acao(acao,extra={}){
+ if(m!==mesCond()||estadoCond(c,m)!=='Reservado')throw Error('Atualize a competência.');
+ const res=await fetch('/api/condominio',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+getLocalSession().access_token},body:JSON.stringify({acao,mes:m,contrato:String(c.id),linha:inp.value,...extra})});
+ const data=await res.json();if(!res.ok)throw Error(data.error||'Operação bloqueada.');return data;
+ }
+ btn.onclick=async()=>{
+ btn.disabled=true;msg.textContent='Consultando o Asaas…';preview.replaceChildren();
+ try{const p=await acao('simular');
+ if(!d.open||!btn.isConnected||inp.value.replace(/\D/g,'')!==p.linha)return;
+ msg.textContent='';
+ preview.innerHTML=`<hr><strong>${condHtml(p.nome)}</strong><p>CPF/CNPJ ${condHtml(p.doc)}</p><p>${dinheiroCond(p.valor)} • vencimento ${condHtml(p.vencimento.split('-').reverse().join('/'))}</p><p>Confira o beneficiário e a unidade no boleto original.</p><button class="btn btn-gold">Autorizar pagamento de ${dinheiroCond(p.valor)}</button>`;
+ preview.querySelector('button').onclick=async e=>{
+ if(!confirm('Pagar agora '+dinheiroCond(p.valor)+' a '+p.nome+' pelo Asaas?'))return;
+ e.currentTarget.disabled=true;btn.disabled=true;inp.disabled=true;file.disabled=true;
+ try{const r=await acao('pagar',{assinatura:p.assinatura,expira:p.expira,confirmar:true});alert(r.mensagem);d.close()}
+ catch(err){msg.textContent=err.message+' Consulte o Asaas antes de repetir.'}finally{await buscarCond()}
+ };
+ }catch(e){msg.textContent=e.message}finally{btn.disabled=false}
+ };
+}
+  setInterval(()=>{if(!document.hidden&&getLocalSession()?.access_token&&document.querySelector('#tab-boletos.active')&&!document.getElementById('cond-modal').open)void buscarCond()},60000);
   function setTab(name, btn) {
     document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
     document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
@@ -1084,6 +1229,7 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
   function atualizarInterfaceGeral() {
     renderizarTabelaLinear();
     renderizarTaxasCondominiais();
+    if(document.querySelector('#tab-boletos.active,#tab-repasse.active,#tab-resumo_gerencial.active'))void buscarCond();
     if (document.getElementById('tab-resumo_cobranca').classList.contains('active')) gerarTextosCobranca();
     if (document.getElementById('tab-repasse').classList.contains('active')) gerarTextosRepasse();
     if (document.getElementById('tab-resumo_gerencial').classList.contains('active')) renderizarGerencial();
@@ -1643,7 +1789,7 @@ function valorNaCompetencia(c, mes, campo) {
       document.getElementById('condominioBase').value = c.condominio_base > 0 ? formatadorStr(c.condominio_base) : '';
       document.getElementById('valorTaxaAdm').value = c.taxa_adm_fixa > 0 ? formatadorStr(c.taxa_adm_fixa) : '';
 
-      document.getElementById('regraCond').value = c.regra_condominio || 'S';
+      document.getElementById('regraCond').value = c.cond_boleto?'B':c.regra_condominio || 'S';
       document.getElementById('pixCondominio').value = c.pix_condominio || '';
       window.togglePixCond();
 
@@ -1891,7 +2037,7 @@ function valorNaCompetencia(c, mes, campo) {
     const tbody = document.getElementById('tabela-imoveis-linear-body');
     if (forceUI && tbody && contratosDB.length === 0) tbody.innerHTML = '<tr><td colspan="8" style="text-align:center; padding: 20px;">Sincronizando...</td></tr>';
     try {
-      const colunas = 'id,created_at,user_email,proprietario,telefone_proprietario,pix_proprietario,titular_pix,inquilino,cpf_inquilino,email_inquilino,telefone_inquilino,endereco,data_inicio,data_fim,aluguel_base,condominio_base,taxa_adm_fixa,taxa_adm_pct,regra_condominio,pix_condominio,regra_seguro,ativo,reajuste_aplicado,historico_reajuste,lancamentos_mensais,status_cobranca,status_repasse,transf_contas_consumo';
+      const colunas = 'id,created_at,user_email,proprietario,telefone_proprietario,pix_proprietario,titular_pix,inquilino,cpf_inquilino,email_inquilino,telefone_inquilino,endereco,data_inicio,data_fim,aluguel_base,condominio_base,taxa_adm_fixa,taxa_adm_pct,regra_condominio,cond_boleto,pix_condominio,regra_seguro,ativo,reajuste_aplicado,historico_reajuste,lancamentos_mensais,status_cobranca,status_repasse,transf_contas_consumo';
       const resp = await supabaseFetchWithRefresh(`/rest/v1/locacoes?select=${colunas}&order=created_at.desc`, { method: 'GET' });
       if (resp.ok) { contratosDB = await resp.json(); atualizarInterfaceGeral(); } else throw new Error("Erro na API.");
     } catch(e) { if (tbody) tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; color: red;">Falha de conexão: ${e.message}</td></tr>`; } 
@@ -1957,7 +2103,8 @@ function valorNaCompetencia(c, mes, campo) {
       aluguel_base: alugBaseVal, 
       condominio_base: condBaseVal, 
       taxa_adm_fixa: parseMoedaToFloat(document.getElementById('valorTaxaAdm').value),
-      regra_condominio: document.getElementById('regraCond').value || 'S', 
+      cond_boleto: document.getElementById('regraCond').value==='B',
+      regra_condominio: document.getElementById('regraCond').value==='B' ? (contratosDB.find(c=>String(c.id)===String(idContratoEdicao))?.regra_condominio||'S') : document.getElementById('regraCond').value || 'S', 
       pix_condominio: document.getElementById('pixCondominio').value,
       regra_seguro: document.getElementById('regraSeguro').value || 'S'
     };
@@ -2231,9 +2378,9 @@ function valorNaCompetencia(c, mes, campo) {
           <td><strong style="font-size:0.85rem;">${c.inquilino}</strong></td><td style="font-size:0.75rem;">${c.endereco}</td>
           <td class="fit"><input type="date" value="${v.vencimentoCustom}" onchange="updateLancamentoMensal(${i}, 'vencimento_custom', this.value)" class="input-calc" style="width:128px; text-align:center; font-weight:bold; color:var(--primary);"></td>
           <td class="fit"><input type="text" value="${v.alugProp}" onchange="updateLancamentoMensal(${i}, 'aluguel_prop', this.value)" onkeyup="formatarMoedaInput(this)" class="input-calc"></td>
-          <td class="fit"><input type="text" value="${v.condProp}" onchange="updateLancamentoMensal(${i}, 'cond_prop', this.value)" onkeyup="formatarMoedaInput(this)" class="input-calc"></td>
+          <td class="fit"><input type="text" value="${v.condProp}" ${registroCond(c,mesRef)?"disabled":""} onchange="updateLancamentoMensal(${i}, 'cond_prop', this.value)" onkeyup="formatarMoedaInput(this)" class="input-calc"></td>
           <td class="fit"><input type="text" value="${v.alugMes}" onchange="updateLancamentoMensal(${i}, 'aluguel_mes', this.value)" onkeyup="formatarMoedaInput(this)" class="input-calc"></td>
-          <td class="fit"><input type="text" value="${v.condMes}" onchange="updateLancamentoMensal(${i}, 'cond_mes', this.value)" onkeyup="formatarMoedaInput(this)" class="input-calc"></td>
+          ${c.cond_boleto||registroCond(c,mesRef)?`<td class="fit"><button class="btn btn-gold" style="font-size:12px" onclick="editarCond(${i})">${registroCond(c,mesRef)?'Editar boleto':'Lançar boleto'}</button><small style="display:block">${registroCond(c,mesRef)?'Total '+dinheiroCond(registroCond(c,mesRef).total)+'<br>Cota extra '+dinheiroCond(registroCond(c,mesRef).extra)+'<br>Inquilino '+fmtMoeda(mCond):'Total e cota extra'}</small></td>`:`<td class="fit"><input type="text" value="${v.condMes}" onchange="updateLancamentoMensal(${i}, 'cond_mes', this.value)" onkeyup="formatarMoedaInput(this)" class="input-calc"></td>`}
           <td class="fit"><input type="text" value="${v.iptu}" onchange="updateLancamentoMensal(${i}, 'iptu', this.value)" onkeyup="formatarMoedaInput(this)" class="input-calc"></td>
           <td class="fit"><input type="text" value="${v.bombeiro}" onchange="updateLancamentoMensal(${i}, 'bombeiro', this.value)" onkeyup="formatarMoedaInput(this)" class="input-calc"></td>
           <td class="fit"><input type="text" value="${v.seguro}" onchange="updateLancamentoMensal(${i}, 'seguro', this.value)" onkeyup="formatarMoedaInput(this)" class="input-calc"></td>
@@ -2300,6 +2447,8 @@ function valorNaCompetencia(c, mes, campo) {
       const valorTotal = valorTotalBase + 2.99; 
       const mesRef = document.getElementById('filtro-mes').value; 
       const vMes = getVariaveisMes(c, mesRef);
+      if(c.cond_boleto&&!registroCond(c,mesRef))return alert('Lance o boleto em Taxas Condominiais antes de emitir.');
+      if(registroCond(c,mesRef) && (Math.round(valorTotalBase*100)<registroCond(c,mesRef).total+Math.round(parseMoedaToFloat(valorNaCompetencia(c,mesRef,'taxa_adm_fixa'))*100)+ (c.regra_seguro==='N'?Math.round(parseMoedaToFloat(vMes.seguro)*100):0)))return alert('Cobrança insuficiente para condomínio e administração.');
       const dataVenc = vMes.vencimentoCustom || getQuintoDiaUtil(mesRef).iso;
 
       const btn = document.getElementById(`btn-asaas-${idReg}`);
@@ -2325,7 +2474,7 @@ function valorNaCompetencia(c, mes, campo) {
                   nomeInquilino: c.inquilino, 
                   cpfInquilino: c.cpf_inquilino, 
                   emailInquilino: c.email_inquilino, 
-                  valor: valorTotal, 
+                  valor: valorTotal, boletoCond: registroCond(c,mesRef)||null, 
                   vencimento: dataVenc, 
                   descricao: [`Aluguel M&IC - ${mesRef} - ${c.endereco}`,vMes.desc_outras].filter(Boolean).join('\n'), 
                   externalReference: `${c.id || c._tempId}||${mesRef}`,
@@ -2973,14 +3122,16 @@ function valorNaCompetencia(c, mes, campo) {
                 const anterior = registro.transporte_recebido;
                 const herdado = anterior?.totalCentavos || 0;
                 const mic = cent(regras.taxaAdm) + (regras.regraSeguro === 'N' ? cent(registro.seguro) : 0);
-                const cond = regras.regraCondominio === 'N' ? cent(registro.cond_prop)+cent(registro.cond_mes) : 0;
-                const novas = [principal-herdado-mic-cond, mic, cond];
+                const reservaBoleto=registro.boleto_cond?.total||0;
+                const cond = !reservaBoleto && regras.regraCondominio === 'N' ? cent(registro.cond_prop)+cent(registro.cond_mes) : 0;
+                const novas = [principal-herdado-mic-cond-reservaBoleto, mic, cond];
                 if (novas.some(v=>!Number.isSafeInteger(v)||v<0)) throw new Error('Confira a composição do principal.');
                 const multa = previa?.multaCentavos || 0;
                 const juros = previa?.jurosCentavos || 0;
                 const comMulta = acrescer(novas,multa);
                 const comJuros = acrescer(novas,juros);
                 const partes = novas.map((v,i)=>comMulta[i]+comJuros[i]-v);
+                partes[2]+=reservaBoleto;
                 if (anterior) {
                     const origem = anterior.composicaoOrigem;
                     const primeira = origem.reemissao?.previa || anterior.previa;
@@ -3028,12 +3179,12 @@ function valorNaCompetencia(c, mes, campo) {
       let desc = parseMoedaToFloat(v.desconto);
       let vTaxaAdm = parseMoedaToFloat(valorNaCompetencia(c,mesRef,'taxa_adm_fixa')); 
       
-      let repassaCond = c.regra_condominio !== 'N'; 
+      const boletoMes=registroCond(c,mesRef); let repassaCond = !boletoMes && c.regra_condominio !== 'N'; 
       let repassaSeguro = c.regra_seguro !== 'N';
 
       let totalReceitas = pAlug + pCond + mAlug + mCond + iptu + bomb + seg + out - desc;
       
-      let valCondominioPix = repassaCond ? 0 : (pCond + mCond);
+      let valCondominioPix = boletoMes?boletoMes.total/100:repassaCond ? 0 : (pCond + mCond);
       let valSeguroMIC = repassaSeguro ? 0 : seg;
       let valProprietario = totalReceitas - vTaxaAdm - valCondominioPix - valSeguroMIC;
       let valMIC = vTaxaAdm + valSeguroMIC;
@@ -3085,7 +3236,8 @@ function valorNaCompetencia(c, mes, campo) {
           '• ' + txtChaveWpp
       ].join('\n');
       const notasRepasse = [];
-      if (!repassaCond && valCondominioPix > 0) notasRepasse.push('• Condomínio: ' + fmtMoeda(valCondominioPix) + ' destinado diretamente ao síndico (PIX: ' + (c.pix_condominio || 'Não informado') + ').');
+      if (boletoMes) notasRepasse.push('• Condomínio por boleto: '+dinheiroCond(boletoMes.total)+' • Cota extra descontada: '+dinheiroCond(boletoMes.extra));
+      else if (!repassaCond && valCondominioPix > 0) notasRepasse.push('• Condomínio: ' + fmtMoeda(valCondominioPix) + ' destinado diretamente ao síndico (PIX: ' + (c.pix_condominio || 'Não informado') + ').');
       if (!repassaSeguro && seg > 0) notasRepasse.push('• Seguro: ' + fmtMoeda(seg) + ' reservado para pagamento pela corretora.');
       if (notasRepasse.length) texto += '\n\n*OBSERVAÇÕES*\n' + notasRepasse.join('\n');
       texto += '\n\nEm caso de dúvida, fale conosco por aqui.\n*M&IC Corretores de Imóveis*';
@@ -3111,7 +3263,7 @@ function valorNaCompetencia(c, mes, campo) {
           acaoHtml = `<div style="text-align:center; padding:12px; color:#166534; font-size:0.9rem; font-weight:bold; border-top: 1px dashed #22c55e; margin-top: 10px;">✅ Transferências Concluídas!</div>`;
       }
 
-      let breakdownProp = "";
+      let breakdownProp = boletoMes && boletoMes.extra ? '↳ (−) Cota extra: '+dinheiroCond(boletoMes.extra)+'<br>' : '';
       if (pAlug > 0) breakdownProp += `&nbsp;&nbsp;&nbsp;↳ Alug. Prop.: ${fmtMoeda(pAlug)}<br>`;
       if (pCond > 0 && repassaCond) breakdownProp += `&nbsp;&nbsp;&nbsp;↳ Cond. Prop.: ${fmtMoeda(pCond)}<br>`;
       if (mAlug > 0) breakdownProp += `&nbsp;&nbsp;&nbsp;↳ Aluguel: ${fmtMoeda(mAlug)}<br>`;
@@ -3148,7 +3300,7 @@ function valorNaCompetencia(c, mes, campo) {
                1. Proprietário: <strong>${fmtMoeda(valProprietario)}</strong> ${botaoWhatsAppRecebedor(c,mesRef,'prop',valProprietario)}<br>
                ${breakdownProp}
                2. M&IC (Taxa Administração): <strong>${fmtMoeda(valMIC)}</strong> ${botaoWhatsAppRecebedor(c,mesRef,'mic',valMIC)}<br>
-               ${valCondominioPix > 0 ? `3. Síndico/Condomínio: <strong>${fmtMoeda(valCondominioPix)}</strong> ${botaoWhatsAppRecebedor(c,mesRef,'cond',valCondominioPix)}<br>` : ''}
+               ${boletoMes ? 'Boleto • '+dinheiroCond(boletoMes.total)+' • '+estadoCond(c,mesRef) : valCondominioPix > 0 ? `3. Síndico/Condomínio: <strong>${fmtMoeda(valCondominioPix)}</strong> ${botaoWhatsAppRecebedor(c,mesRef,'cond',valCondominioPix)}<br>` : ''}
            </div>
 
            <textarea id="${idTextArea}" style="display:none;">${texto}</textarea>
@@ -3198,7 +3350,8 @@ function valorNaCompetencia(c, mes, campo) {
       if (tipo === 'prop') {
           item('Aluguel proporcional',numero(v.alugProp));
           item('Aluguel',numero(v.alugMes));
-          if (c.regra_condominio !== 'N') { item('Condomínio proporcional',numero(v.condProp)); item('Condomínio',numero(v.condMes)); }
+          if (registroCond(c,mesRef)) item('Cota extra do proprietário',-registroCond(c,mesRef).extra/100);
+          else if (c.regra_condominio !== 'N') { item('Condomínio proporcional',numero(v.condProp)); item('Condomínio',numero(v.condMes)); }
           item('IPTU',numero(v.iptu)); item('Bombeiro',numero(v.bombeiro));
           if (c.regra_seguro !== 'N') item('Seguro',numero(v.seguro));
           item('Outras taxas',numero(v.outras_taxas));
@@ -3225,6 +3378,7 @@ function valorNaCompetencia(c, mes, campo) {
       mensagem.push('','*Demonstrativo*',...detalhes,'','💰 *TOTAL '+(tipo==='cond'?'TRANSFERIDO':'REPASSADO')+': '+fmtMoeda(valor)+'*','✅ *Transferência concluída no Asaas.*');
       if (tipo!=='mic') mensagem.push('','Em caso de dúvida, fale conosco por aqui.');
       mensagem.push('*M&IC Corretores de Imóveis*');
+      if(tipo==='prop' && registroCond(c,mesRef))mensagem.splice(mensagem.length-2,0,'Condomínio por boleto: '+dinheiroCond(registroCond(c,mesRef).total)+' • '+estadoCond(c,mesRef));
       let telefone = tipo==='prop' ? String(c.telefone_proprietario || '').replace(/\D/g,'') : tipo==='cond' ? celularPixCondominio(c.pix_condominio) : '';
       if (telefone.length===10 || telefone.length===11) telefone='55'+telefone;
       if (!/^55\d{10,11}$/.test(telefone)) telefone='';
@@ -3304,13 +3458,13 @@ function valorNaCompetencia(c, mes, campo) {
           let desc = parseMoedaToFloat(v.desconto);
           let vTaxaAdm = parseMoedaToFloat(valorNaCompetencia(c,mesRef,'taxa_adm_fixa'));
 
-          let repassaCond = c.regra_condominio !== 'N'; 
+          const boletoMes=registroCond(c,mesRef); let repassaCond = !boletoMes && c.regra_condominio !== 'N'; 
           let repassaSeguro = c.regra_seguro !== 'N';
           let baseTotal = pAlug + pCond + mAlug + mCond + iptu + bomb + seg + out - desc;
           
           if(situacaoMes(c,mesRef)!=='transportada') totalArrecadado += (registroDoMes(c,mesRef).reemissao?.previa.novoTotalCentavos/100 || baseTotal+2.99); 
           
-          let valCondominioPix = repassaCond ? 0 : (pCond + mCond);
+          let valCondominioPix = boletoMes?boletoMes.total/100:repassaCond ? 0 : (pCond + mCond);
           let valSeguroMIC = repassaSeguro ? 0 : seg;
           
           let valProprietario = baseTotal - vTaxaAdm - valCondominioPix - valSeguroMIC;
@@ -3356,7 +3510,7 @@ if (cobStatus === 'recebida' && repStatus !== 'recebida') {
     corGeral = '#a16207';
 }
 if (repStatus === 'recebida') { 
-    repGeralStatus = 'Concluído no Asaas'; bgGeral = '#dcfce7'; corGeral = '#166534'; iconeRep = '✅'; 
+    repGeralStatus = boletoMes?'Pix concluídos':'Concluído no Asaas'; bgGeral = '#dcfce7'; corGeral = '#166534'; iconeRep = '✅'; 
 }
 
 let stPropIcon = (repStatus === 'recebida' || sR[`${mesRef}_prop`] === 'pago') ? '✅' : '⏳';
@@ -3371,7 +3525,7 @@ let badgeRep = `
 <div style="text-align: left; font-size: 0.7rem; line-height: 1.4; color: #475569; background: #f8fafc; padding: 4px; border: 1px solid #e2e8f0; border-radius: 4px;">
     <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin:0;"><span style="flex:1;">${stPropIcon} Proprietário:</span> <strong>${fmtMoeda(valProprietario)}</strong> ${botaoWhatsAppRecebedor(c,mesRef,'prop',valProprietario)}</div>
     <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin:0;"><span style="flex:1;">${stMicIcon} M&IC (Taxa+Seg):</span> <strong>${fmtMoeda(valMIC)}</strong> ${botaoWhatsAppRecebedor(c,mesRef,'mic',valMIC)}</div>
-    ${valCondominioPix > 0 ? `<div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin:0;"><span style="flex:1;">${stCondIcon} Síndico/Cond.:</span> <strong>${fmtMoeda(valCondominioPix)}</strong> ${botaoWhatsAppRecebedor(c,mesRef,'cond',valCondominioPix)}</div>` : ''}
+    ${boletoMes ? 'Boleto • '+dinheiroCond(boletoMes.total)+' • '+estadoCond(c,mesRef) : valCondominioPix > 0 ? `<div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin:0;"><span style="flex:1;">${stCondIcon} Síndico/Cond.:</span> <strong>${fmtMoeda(valCondominioPix)}</strong> ${botaoWhatsAppRecebedor(c,mesRef,'cond',valCondominioPix)}</div>` : ''}
 </div>
 `;
 
@@ -3488,10 +3642,10 @@ let badgeRep = `
           let desc = parseMoedaToFloat(v.desconto);
           let vTaxaAdm = parseMoedaToFloat(valorNaCompetencia(c,mesRef,'taxa_adm_fixa'));
 
-          let repassaCond = c.regra_condominio !== 'N'; let repassaSeguro = c.regra_seguro !== 'N';
+          const boletoMes=registroCond(c,mesRef); let repassaCond = !boletoMes && c.regra_condominio !== 'N'; let repassaSeguro = c.regra_seguro !== 'N';
           let baseTotal = pAlug + pCond + mAlug + mCond + iptu + bomb + seg + out - desc;
           
-          let valCondominioPix = repassaCond ? 0 : (pCond + mCond);
+          let valCondominioPix = boletoMes?boletoMes.total/100:repassaCond ? 0 : (pCond + mCond);
           let valSeguroMIC = repassaSeguro ? 0 : seg;
           let valProprietario = baseTotal - vTaxaAdm - valCondominioPix - valSeguroMIC;
           let valMIC = vTaxaAdm + valSeguroMIC;
@@ -3504,14 +3658,14 @@ let badgeRep = `
               'R$ 2.99',                          
               'R$ ' + fmtMoeda(valMIC),            
               'R$ ' + fmtMoeda(valProprietario),  
-              'R$ ' + fmtMoeda(valCondominioPix), 
+              fmtMoeda(valCondominioPix)+(boletoMes?' • '+estadoCond(c,mesRef):''), 
               '✅ OK'                             
           ]);
       });
 
       doc.autoTable({
         startY: 85,
-        head: [['Arrecadado (Total Inq.)', 'Tarifa Bancária', 'Comissão (M&IC)', 'Repasse (Proprietário)', 'Condomínio (Síndico)', 'Status']],
+        head: [['Arrecadado (Total Inq.)', 'Tarifa Bancária', 'Comissão (M&IC)', 'Repasse (Proprietário)', 'Condomínio (Pix/boleto)', 'Status']],
         body: tableData,
         theme: 'grid',
         headStyles: { fillColor: [43, 38, 27], textColor: [255,255,255] },
