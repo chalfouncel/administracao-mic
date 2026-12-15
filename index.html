@@ -1099,6 +1099,8 @@ const chaveCond=(c,m)=>String(c.id)+'|'+m;
 function estadoCond(c,m){
  const r=reservasCond.get(chaveCond(c,m)),b=registroCond(c,m);
  if(!b)return 'Cadastrar boleto';
+ if(r?.estado==='revisar_autorizacao')return 'Revisar autorização do boleto';
+ if(r?.estado==='autorizado')return 'Autorizado • aguardando repasse ou saldo';
  if(r?.estado==='pago')return 'Pago';
  if(r?.estado==='conferir')return 'Conferir no Asaas • não repetir';
  if(['enviando','pendente'].includes(r?.estado))return 'Aguardando confirmação';
@@ -1130,13 +1132,90 @@ function listarCond(){
  return `<article class="cond-linha"><div><strong>${condHtml(c.endereco)}</strong><small>${condHtml(c.proprietario)}</small></div>
  <div><strong>${b?dinheiroCond(b.total):'—'}</strong><small>${b?'Vence em '+condHtml(b.vencimento.split('-').reverse().join('/')):'Sem lançamento'}</small></div>
  <div><strong style="color:${ok||nome==='Pago'?'#166534':'#993c17'}">${nome}</strong><small>${b?'Cota do proprietário '+dinheiroCond(b.extra):''}</small></div>
- <div>${!b?'<button class="btn btn-gold" onclick="editarCond('+i+')">Cadastrar</button>':recibo&&/^https:\/\/(?:[\w-]+\.)*asaas\.com\//i.test(recibo)?'<a target="_blank" rel="noopener" href="'+condHtml(recibo)+'">Ver comprovante</a>':nome==='Pago'?'Comprovante no Asaas':'<button class="btn btn-gold" '+(ok?'':'disabled')+' onclick="conferirCond('+i+')">Conferir boleto</button>'}</div></article>`;
+ <div>${!b?'<button class="btn btn-gold" onclick="editarCond('+i+')">Cadastrar</button>':recibo&&/^https:\/\/(?:[\w-]+\.)*asaas\.com\//i.test(recibo)?'<a target="_blank" rel="noopener" href="'+condHtml(recibo)+'">Ver comprovante</a>':nome==='Pago'?'Comprovante no Asaas':b.linha?'<span>Autorize na aba Repasse</span>':'<button class="btn btn-gold" '+(ok?'':'disabled')+' onclick="conferirCond('+i+')">Conferir boleto</button>'}</div></article>`;
  }).join('')||'<p>Nenhum condomínio por boleto nesta competência.</p>';
 }
 function painelCond(c,m,html){
  const d=document.getElementById('cond-modal');
  d.innerHTML='<form method="dialog"><button class="btn" style="float:right">Fechar</button></form><h3>'+condHtml(c.endereco)+'</h3><p>'+formatarMesAno(m)+'</p>'+html+'<p id="cond-aviso" role="alert" style="color:#9a3412"></p>';
  if(!d.open)d.showModal(); return d;
+}
+async function apiBoleto(acao,id,mes,extra={}){
+ const res=await fetch('/api/condominio',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+(getLocalSession()?.access_token||'')},
+   body:JSON.stringify({acao,contrato:String(id??''),mes,...extra})});
+ const data=await res.json();
+ if(!res.ok)throw Error(data.error||'Operação bloqueada.');
+ return data;
+}
+
+async function confirmarRepasseBoleto(ids,mes,coletivo=false){
+ const contratos=ids.map(id=>contratosDB.find(c=>String(c.id)===String(id)));
+ if(contratos.some(c=>!c))return alert('Atualize a lista de imóveis.');
+ const novos=contratos.filter(c=>registroCond(c,mes)?.linha);
+ const antigos=contratos.filter(c=>registroCond(c,mes)&&!registroCond(c,mes).linha);
+ const avisoAntigos=antigos.length?'\nHá boletos antigos a autorizar separadamente em Condomínios a Pagar.':'';
+ if(!novos.length){
+   if(coletivo&&!confirm('Autorizar repasses de '+ids.length+' imóvel(is), com Pix coletivo das taxas?'+avisoAntigos))return;
+   return autorizarFila(ids,mes,coletivo);
+ }
+ const keys=ids.map(id=>id+'|'+mes);
+ if(keys.some(k=>repassesEmCurso.has(k)))return;
+ keys.forEach(k=>repassesEmCurso.set(k,true));
+ const d=painelCond(contratos[0],mes,'<p>Conferindo os boletos no Asaas…</p>');
+ try{
+   const conferidos=[];
+   for(const c of novos){
+     const b=registroCond(c,mes);
+     const dados=await apiBoleto('simular_repasse',c.id,mes,{linha:b.linha});
+     if(!d.open||mesCond()!==mes)return;
+     if(!dados.jaAutorizado)conferidos.push(dados);
+   }
+   const linhas=contratos.map(c=>{
+     const card=document.getElementById('img-rep-'+c.id), b=conferidos.find(p=>p.contrato===String(c.id));
+     const valores=card?' • Proprietário '+fmtMoeda(Number(card.dataset.prop))+' • M&IC '+fmtMoeda(Number(card.dataset.mic)):'';
+     return '<li><strong>'+condHtml(c.endereco)+'</strong>'+condHtml(valores)+(b?'<br>Boleto '+dinheiroCond(b.valor)+' • '+condHtml(b.nome)+' • '+condHtml(b.doc)+' • '+condHtml(b.vencimento.split('-').reverse().join('/')):'')+'</li>';
+   }).join('');
+   painelCond(contratos[0],mes,'<ul style="padding-left:20px">'+linhas+'</ul><p>O boleto será enviado após a confirmação do repasse. '+condHtml(avisoAntigos)+'</p><button id="confirmar-repasse-boleto" class="btn btn-gold">Confirmar repasse e boletos</button>');
+   await new Promise(resolve=>{
+     const botao=d.querySelector('#confirmar-repasse-boleto');
+     const cancelar=()=>resolve();
+     d.addEventListener('close',cancelar,{once:true});
+     botao.onclick=async()=>{
+       botao.disabled=true;
+       try{
+         if(mesCond()!==mes)throw Error('Competência alterada.');
+         const r=await apiBoleto('autorizar_repasse',null,mes,{ids:ids.map(String),coletivo,boletos:conferidos,confirmar:true});
+         d.close();alert(r.repasses+' repasse(s) e '+r.boletos+' boleto(s) autorizados.');
+       }catch(e){d.querySelector('#cond-aviso').textContent=e.message;botao.disabled=false;return;}
+       d.removeEventListener('close',cancelar);resolve();
+     };
+   });
+ }catch(e){if(d.open){d.querySelector('#cond-aviso').textContent=e.message;d.querySelector('h3+p+p')?.remove()}}
+ finally{keys.forEach(k=>repassesEmCurso.delete(k));await lerFilaRepasse();await buscarCond();}
+}
+
+async function abrirPrestacaoBoleto(id,mes){
+ const c=contratosDB.find(x=>String(x.id)===String(id));
+ if(!c||mes!==mesCond())return;
+ const d=painelCond(c,mes,'<p>Buscando comprovantes no Asaas…</p>');
+ try{
+   const docs=await apiBoleto('comprovantes',id,mes);
+   if(!d.open||mes!==mesCond())return;
+   const b=registroCond(c,mes),v=getVariaveisMes(c,mes), f=parseMoedaToFloat;
+   const tel=String(c.telefone_proprietario||'').replace(/\D/g,'');
+   const numero=/^\d{10,11}$/.test(tel)?'55'+tel:tel;
+   if(!/^55\d{10,11}$/.test(numero))throw Error('Cadastre o telefone do proprietário.');
+   const texto=[saudacaoWhatsApp()+' '+(c.proprietario||''),'*Prestação de contas • '+formatarMesAno(mes)+'*',c.endereco,
+     'Aluguel da competência '+fmtMoeda(f(v.alugProp)+f(v.alugMes)),
+     ...[['IPTU',v.iptu],['Bombeiro',v.bombeiro],['Seguro',v.seguro],['Outras taxas',v.outras_taxas],['Desconto',v.desconto]].filter(([,x])=>f(x)>0).map(([label,x])=>label+' '+fmtMoeda(f(x))),
+     'Condomínio pago '+dinheiroCond(Number(docs.total)),
+     'Cota extra do proprietário '+dinheiroCond(b.extra),
+     'Taxa de administração '+fmtMoeda(f(valorNaCompetencia(c,mes,'taxa_adm_fixa'))),
+     'Repasse ao proprietário '+fmtMoeda(docs.valorRepasse),'','Comprovante do condomínio '+docs.boleto,
+     ...(docs.pix?['Comprovante do repasse '+docs.pix]:[]), 'M&IC Corretores de Imóveis'].join('\n');
+   painelCond(c,mes,'<textarea id="prestacao-boleto-texto" readonly rows="12" style="width:100%">'+condHtml(texto)+'</textarea>'+
+      '<a class="btn btn-whatsapp" target="_blank" rel="noopener" href="https://wa.me/'+numero+'?text='+encodeURIComponent(texto)+'">Abrir WhatsApp com a prestação</a>');
+ }catch(e){if(d.open)d.querySelector('#cond-aviso').textContent=e.message;}
 }
 function editarCond(i){
  const c=contratosDB[i],m=mesCond(),b=registroCond(c,m),s=JSON.parse(c.status_cobranca||'{}'),v=getVariaveisMes(c,m);
@@ -1145,21 +1224,28 @@ function editarCond(i){
  const d=painelCond(c,m,`<label>Total do boleto (R$)<input id="cond-bruto" inputmode="numeric" value="${b?formatadorStr(b.total/100):''}"></label>
  <label>Cota extra do proprietário (R$)<input id="cond-extra" inputmode="numeric" value="${b?formatadorStr(b.extra/100):'0,00'}"></label>
  <label>Vencimento do condomínio<input id="cond-data" type="date" value="${b?condHtml(b.vencimento):''}"></label>
+ <label>PDF do boleto<input id="cond-pdf" type="file" accept="application/pdf"></label>
+ <label>Linha digitável<input id="cond-linha" inputmode="numeric" value="${b?.linha?condHtml(b.linha):''}"></label>
  <p id="cond-net"></p><p>Não repita a cota em Desconto. O condomínio do mês será substituído pelo valor do inquilino.</p>
  <button class="btn btn-gold" id="cond-save">Salvar nesta competência</button>`);
- const [bruto,extra,venc]=d.querySelectorAll('input'),botao=d.querySelector('#cond-save');
+ const [bruto,extra,venc,pdf,linha]=d.querySelectorAll('input'),botao=d.querySelector('#cond-save');
+ pdf.onchange=async()=>{linha.value='';try{linha.value=await lerPdfCond(pdf.files[0]);d.querySelector('#cond-aviso').textContent='Confira a linha extraída.'}catch(e){d.querySelector('#cond-aviso').textContent=e.message}};
  function valores(){
  const t=Math.round(parseMoedaToFloat(bruto.value)*100),e=Math.round(parseMoedaToFloat(extra.value)*100);
  d.querySelector('#cond-net').textContent='Condomínio do inquilino • '+dinheiroCond(t-e);
- return {total:t,extra:e,vencimento:venc.value};
+ return {total:t,extra:e,vencimento:venc.value,linha:linha.value.replace(/\D/g,'')};
  }
  for(const campo of [bruto,extra])campo.oninput=()=>{formatarMoedaInput(campo);valores()};valores();
  botao.onclick=async()=>{
  const obj=valores();
+ if(!/^\d{47}$/.test(obj.linha)||Number(obj.linha.slice(-10))!==obj.total)return alert('Informe a linha digitável do boleto com o valor total informado.');
  if(!obj.vencimento||obj.total<=0||obj.extra<0||obj.extra>obj.total||mesCond()!==m||!c.id)return alert('Confira competência, valores e vencimento.');
  if(parseMoedaToFloat(v.desconto)>0&&!confirm('Já existe um desconto neste mês. Confirma que ele é independente da cota extra?'))return;
  botao.disabled=true;
  try{
+ const dados=await apiBoleto('conferir_cadastro',c.id,m,obj);
+ if(!confirm('Vincular o boleto de '+dinheiroCond(obj.total)+' a este imóvel?\nBeneficiário: '+dados.nome+' • '+dados.doc+'\nVencimento: '+obj.vencimento))return;
+ if(mesCond()!==m||!d.open)return;
  const all=JSON.parse(c.lancamentos_mensais||'{}'),l=all[m]||={};
  Object.assign(l,{cond_mes:((obj.total-obj.extra)/100).toFixed(2).replace('.',','),cond_prop:'Não',boleto_cond:obj});
  const novo=JSON.stringify(all);
@@ -2448,6 +2534,7 @@ function valorNaCompetencia(c, mes, campo) {
       const mesRef = document.getElementById('filtro-mes').value; 
       const vMes = getVariaveisMes(c, mesRef);
       if(c.cond_boleto&&!registroCond(c,mesRef))return alert('Lance o boleto em Taxas Condominiais antes de emitir.');
+      if(registroCond(c,mesRef) && !registroCond(c,mesRef).linha)return alert('Complete a linha digitável em Taxas Condominiais antes de emitir.');
       if(registroCond(c,mesRef) && (Math.round(valorTotalBase*100)<registroCond(c,mesRef).total+Math.round(parseMoedaToFloat(valorNaCompetencia(c,mesRef,'taxa_adm_fixa'))*100)+ (c.regra_seguro==='N'?Math.round(parseMoedaToFloat(vMes.seguro)*100):0)))return alert('Cobrança insuficiente para condomínio e administração.');
       const dataVenc = vMes.vencimentoCustom || getQuintoDiaUtil(mesRef).iso;
 
@@ -2810,6 +2897,7 @@ function valorNaCompetencia(c, mes, campo) {
      for (const c of marcados) {
          const id = c.id || c._tempId;
          const cobranca = tipo === 'cobranca';
+         if(!cobranca && registroCond(c,mesRef))continue;
          const texto = document.getElementById((cobranca ? 'txt-cob-' : 'txt-rep-')+id)?.value;
          if (!texto?.trim()) continue;
          let telefone = String((cobranca ? c.telefone_inquilino : c.telefone_proprietario) || '').replace(/\D/g,'');
@@ -2819,6 +2907,7 @@ function valorNaCompetencia(c, mes, campo) {
          url.searchParams.set('text',texto);
          mensagens.push({nome:(cobranca ? c.inquilino : c.proprietario) || c.endereco,texto,url:url.href});
      }
+     if(!mensagens.length&&tipo==='repasse')return alert('Para imóveis com boleto, use Prestação e comprovantes no cartão de cada proprietário.');
      escolherEnvioWhatsApp(mensagens);
   }
 
@@ -3019,7 +3108,7 @@ function valorNaCompetencia(c, mes, campo) {
       const idTextArea = `txt-cob-${idReg}`; const idCard = `img-cob-${idReg}`;
       container.innerHTML += `
         <div style="background: ${bgPainel}; border: 1px solid #cbd5e1; border-radius: 8px; padding: 16px; max-width: 460px; margin: 0 auto; width: 100%;">
-           <div id="${idCard}" class="receipt-box">
+           <div id="${idCard}" data-prop="${valProprietario}" data-mic="${valMIC}" class="receipt-box">
               <div style="font-weight:900; font-size:1.1rem; color:var(--primary);">COBRANÇA</div>
               <p style="font-size:0.9rem; margin-bottom:4px;"><strong>Inquilino:</strong> ${c.inquilino}</p>
               <p style="font-size:0.85rem; color:#dc2626; font-weight:bold; margin-bottom:12px;">Vencimento: ${vencimento.formatada}</p>
@@ -3080,7 +3169,7 @@ function valorNaCompetencia(c, mes, campo) {
       finally { keys.forEach(key=>repassesEmCurso.delete(key)); await lerFilaRepasse(); atualizarInterfaceGeral(); }
   }
   function realizarTransferencias(id) {
-      return autorizarFila([id],document.getElementById('filtro-mes').value);
+      return confirmarRepasseBoleto([id],mesCond());
   }
   function transferirTodas() {
       const mes=document.getElementById('filtro-mes').value;
@@ -3090,7 +3179,7 @@ function valorNaCompetencia(c, mes, campo) {
             && !filaDoPainel.has(String(c.id)+'|'+mes);
       }).map(c=>c.id);
       if (!ids.length) return alert('Nenhum novo repasse liberado para este mês.');
-      if (confirm('Autorizar o repasse de '+ids.length+' imóvel(is) para '+mes+' com um Pix coletivo das taxas da M&IC?')) return autorizarFila(ids,mes,true);
+      return confirmarRepasseBoleto(ids,mes,true);
   }
 
 
@@ -3249,6 +3338,9 @@ function valorNaCompetencia(c, mes, campo) {
       let acaoHtml = '';
       const fila=filaDoPainel.get(String(idReg)+'|'+mesRef);
       const acompanhandoRepasse = repassesEmCurso.has(String(idReg)+'|'+mesRef);
+      const informarBoleto=!!boletoMes;
+      const podeEnviar= isRepasseFeito && reservasCond.get(chaveCond(c,mesRef))?.estado==='pago';
+      const podeRetomar= isRepasseFeito && boletoMes?.linha && ['reservado','revisar_autorizacao'].includes(reservasCond.get(chaveCond(c,mesRef))?.estado);
       
       if (fila?.estado==='conferir' && !isRepasseFeito) {
           const span=document.createElement('span'); span.textContent=fila.detalhe;
@@ -3258,11 +3350,12 @@ function valorNaCompetencia(c, mes, campo) {
       } else if (acompanhandoRepasse || (!isRepasseFeito && ['aguardando','processando'].includes(fila?.estado))) { acaoHtml='<div role="status" style="padding:12px;text-align:center;">Processando repasse. Aguarde a confirmação do Asaas…</div>'; } else if (situacaoMes(c,mesRef)==='transportada') { acaoHtml='Saldo transportado. Repasse na competência seguinte.'; } else if (!isCobrancaPaga) {
           acaoHtml = `<div style="text-align:center; padding:10px; color:#a16207; background:#fef9c3; border-radius:6px; font-size:0.8rem;">⏳ Aguardando Inquilino pagar no Asaas para liberar repasse.</div>`;
       } else if (isCobrancaPaga && !isRepasseFeito) {
-          acaoHtml = `<button id="btn-transf-${idReg}" class="btn btn-gold" style="width:100%; padding: 12px; font-size: 0.9rem;" onclick="realizarTransferencias('${idReg}')">${['prop','mic','cond'].some(tipo => statusRep[mesRef+'_'+tipo] === 'enviado') ? 'Acompanhar e continuar repasse' : '💸 Realizar Transferências Automáticas'}</button>`;
+          acaoHtml = `<button id="btn-transf-${idReg}" class="btn btn-gold" style="width:100%; padding: 12px; font-size: 0.9rem;" onclick="realizarTransferencias('${idReg}')">${['prop','mic','cond'].some(tipo => statusRep[mesRef+'_'+tipo] === 'enviado') ? 'Acompanhar e continuar repasse' : boletoMes?.linha ? 'Repassar e pagar condomínio' : '💸 Realizar Transferências Automáticas'}</button>`;
       } else {
           acaoHtml = `<div style="text-align:center; padding:12px; color:#166534; font-size:0.9rem; font-weight:bold; border-top: 1px dashed #22c55e; margin-top: 10px;">✅ Transferências Concluídas!</div>`;
       }
 
+      if(podeRetomar)acaoHtml+='<button class="btn btn-gold" onclick="realizarTransferencias(\''+idReg+'\')">Autorizar só o boleto</button>';
       let breakdownProp = boletoMes && boletoMes.extra ? '↳ (−) Cota extra: '+dinheiroCond(boletoMes.extra)+'<br>' : '';
       if (pAlug > 0) breakdownProp += `&nbsp;&nbsp;&nbsp;↳ Alug. Prop.: ${fmtMoeda(pAlug)}<br>`;
       if (pCond > 0 && repassaCond) breakdownProp += `&nbsp;&nbsp;&nbsp;↳ Cond. Prop.: ${fmtMoeda(pCond)}<br>`;
@@ -3309,7 +3402,7 @@ function valorNaCompetencia(c, mes, campo) {
            
            <div style="display: flex; gap: 8px;">
               <button class="btn btn-gold" style="flex: 1; padding: 8px; font-size: 0.85rem;" onclick="copiarApenasImagem('${idCard}', this)">📸 Copiar Recibo</button>
-              <a class="btn btn-whatsapp" style="flex: 1; padding: 8px; text-decoration: none; text-align: center; font-size: 0.85rem;" href="https://api.whatsapp.com/send?phone=55${String(c.telefone_proprietario).replace(/\D/g,'')}&text=${encodeURIComponent(texto)}" target="_blank">📲 Enviar WPP</a>
+              ${informarBoleto ? `<button class="btn btn-whatsapp" ${podeEnviar?'':'disabled'} onclick="abrirPrestacaoBoleto('${idReg}','${mesRef}')">${podeEnviar?'Prestação e comprovantes':'Aguardando repasse e boleto'}</button>` : `<a class="btn btn-whatsapp" style="flex: 1; padding: 8px; text-decoration: none; text-align: center; font-size: 0.85rem;" href="https://api.whatsapp.com/send?phone=55${String(c.telefone_proprietario).replace(/\D/g,'')}&text=${encodeURIComponent(texto)}" target="_blank">📲 Enviar WPP</a>`}
            </div>
         </div>`;
     });
@@ -3343,6 +3436,10 @@ function valorNaCompetencia(c, mes, campo) {
           (estado[mesRef+'_'+tipo] == null && estado[mesRef] === 'recebida');
       const estilo = 'display:inline-flex;vertical-align:middle;align-items:center;justify-content:center;width:24px;height:24px;min-height:0;flex:0 0 24px;padding:2px;border:0;border-radius:4px;text-decoration:none;background:transparent;'
       const iconeWhatsApp = '<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 11.7a8.5 8.5 0 0 1-12.6 7.5L3 20.5l1.3-4.8A8.5 8.5 0 1 1 20.5 11.7Z"/><path d="m8.1 7.2 1.3-.3 1.1 2.4-1 1.1c.7 1.6 1.9 2.8 3.5 3.5l1.1-1 2.4 1.1-.3 1.3c-.2 1-1.2 1.6-2.2 1.3-3.8-1-6.8-4-7.8-7.8-.3-1 .3-2 1.9-1.6Z"/></svg>';
+      if(tipo==='prop' && registroCond(c,mesRef)){
+        const pronto=estado[mesRef]==='recebida'&&reservasCond.get(chaveCond(c,mesRef))?.estado==='pago';
+        return `<button type="button" style="${estilo}" title="Prestação e comprovantes" ${pronto?'':'disabled'} onclick="abrirPrestacaoBoleto('${c.id}','${mesRef}')">${iconeWhatsApp}</button>`;
+      }
       if (!pago || !(valor > 0)) return '<button type="button" disabled aria-label="WhatsApp indisponível: repasse pendente" title="Disponível após a confirmação deste repasse" style="'+estilo+'color:#94a3b8;cursor:not-allowed;">'+iconeWhatsApp+'</button>';
       const v = getVariaveisMes(c,mesRef), numero = parseMoedaToFloat;
       const linhas = [];
