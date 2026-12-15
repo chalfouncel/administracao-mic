@@ -1,3 +1,14 @@
+function registrosReajuste(c) {
+    return String(c.historico_reajuste || '').split('\n').filter(linha => linha.startsWith('IGPM_V1 '))
+        .map(linha => JSON.parse(linha.slice(8)));
+}
+
+function valorNaCompetencia(c, mes, campo) {
+    const posterior = registrosReajuste(c).find(registro => registro.vigencia > mes);
+    return posterior ? posterior.antes[campo] : c[campo];
+}
+
+
 async function datasDoGerencial(c,estado,mes,ref,key) {
     async function consultar(caminho) {
         const r=await fetch('https://api.asaas.com/v3/'+caminho,{
@@ -90,7 +101,7 @@ export default async function handler(req, res) {
             return res.status(403).json({error:'Conclua a autenticação em duas etapas.'});
         const tabela = SUPABASE_URL+'/rest/v1/locacoes';
         const headers={apikey:SUPABASE_KEY,Authorization:'Bearer '+SUPABASE_KEY,'Content-Type':'application/json',Prefer:'return=representation'};
-        const leitura=await fetch(tabela+'?id=eq.'+id+'&select=id,user_email,status_cobranca,status_repasse,historico_reajuste',{headers});
+        const leitura=await fetch(tabela+'?id=eq.'+id+'&select=id,user_email,status_cobranca,status_repasse,historico_reajuste,cond_boleto,lancamentos_mensais,taxa_adm_fixa,regra_seguro,aluguel_base,data_inicio',{headers});
         if (!leitura.ok) throw Error('Falha ao ler locação.');
         const [c]=await leitura.json();
         if (!c) return res.status(404).json({error:'Locação não encontrada.'});
@@ -141,9 +152,22 @@ export default async function handler(req, res) {
         if (String(c.historico_reajuste || '').split('\n').some(linha=>linha.startsWith('IGPM_V1 ')) &&
             req.body.historicoReajuste !== c.historico_reajuste)
             return res.status(409).json({error:'Os valores foram reajustados. Atualize a página antes de emitir.'});
+        const lanc=JSON.parse(c.lancamentos_mensais||'{}')[mes]||{}, b=lanc.boleto_cond;
+        if(c.cond_boleto||b){
+            const cent=v=>Math.round(100*(typeof v==='number'?v:/^(?:não|nao)?$/i.test(String(v??''))?0:Number(String(v).replace(/\./g,'').replace(',','.'))));
+            const aluguel=lanc.aluguel_mes??((c.data_inicio&&mes<=c.data_inicio.slice(0,7))||cent(lanc.aluguel_prop)>0?0:valorNaCompetencia(c,mes,'aluguel_base'));
+            const previsto=[aluguel,lanc.aluguel_prop,lanc.cond_mes,lanc.iptu,lanc.bombeiro,lanc.seguro,lanc.outras_taxas].reduce((n,v)=>n+cent(v),299)-cent(lanc.desconto);
+            const custos=cent(valorNaCompetencia(c,mes,'taxa_adm_fixa'))+(c.regra_seguro==='N'?cent(lanc.seguro):0);
+            if(!b||!req.body.linhasRecibo?.length||!req.body.boletoCond||b.total!==req.body.boletoCond.total||b.extra!==req.body.boletoCond.extra||b.vencimento!==req.body.boletoCond.vencimento||
+               !Number.isSafeInteger(b.total)||!Number.isSafeInteger(b.extra)||b.total<=0||b.extra<0||b.extra>b.total||lanc.transporte_recebido||
+               cent(lanc.cond_mes)!==b.total-b.extra||lanc.cond_prop!=='Não'||!Number.isFinite(valor)||
+               cent(valor)!==previsto||!Number.isSafeInteger(custos)||cent(valor)-299<b.total+custos)
+              return res.status(409).json({error:'Confira o boleto, o aluguel disponível e a cota do proprietário antes de emitir.'});
+        }
         let esperado=c.status_cobranca;
         async function gravar(){
             const q=new URLSearchParams({id:'eq.'+id,user_email:'eq.'+c.user_email,status_cobranca:esperado==null?'is.null':'eq.'+esperado,historico_reajuste:c.historico_reajuste==null?'is.null':'eq.'+c.historico_reajuste,select:'id'});
+            if(b)q.set('lancamentos_mensais','eq.'+c.lancamentos_mensais);
             const novo=JSON.stringify(estado);
             const r=await fetch(tabela+'?'+q,{method:'PATCH',headers,body:JSON.stringify({status_cobranca:novo})});
             if (!r.ok || (await r.json()).length!==1) throw Error('Outra operação alterou a cobrança. Atualize o painel e confira.');
@@ -209,7 +233,7 @@ export default async function handler(req, res) {
                 });
             }
 
-            await registrar(fatura);
+            await registrar(fatura,b ? {nome:nomeInquilino,valor:fatura.value,vencimento:fatura.dueDate,linhas:req.body.linhasRecibo} : undefined);
             return res.status(200).json({
                 urlFatura: fatura.invoiceUrl,
                 faturaId: fatura.id
@@ -255,7 +279,7 @@ export default async function handler(req, res) {
             body: JSON.stringify({
                 customer: asaasCustomerId,
                 billingType: "PIX",
-                value: valor,
+                value: b ? Math.round(valor*100)/100 : valor,
                 dueDate: vencimento,
                 description: descricao,
                 externalReference: externalReference
