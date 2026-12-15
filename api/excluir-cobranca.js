@@ -366,10 +366,12 @@ async function revisarFatura(req,res,user) {
             exigir(Object.entries(previa.valoresParaConfirmar).every(([k,v])=>valoresParaConfirmar?.[k]===v),'A prévia mudou. Consulte novamente.');
             if(acao==='conferir_previa') return res.status(200).json({...previa,previaConferida:true});
         }
+        exigir(!registro.boleto_cond || previa?.etapa!=='virada_do_mes','Boleto de condomínio vinculado. O transporte para o mês seguinte exige conferência manual.');
         const transportar=previa?.etapa==='virada_do_mes';
         let destino;
         if(transportar){
             destino=meses[previa.destino] ||= {};
+            exigir(!destino.boleto_cond,'A competência seguinte já possui boleto de condomínio. Confira o saldo manualmente.');
             exigir(!st[previa.destino] && !st[previa.destino+'_url'] && !destino.transporte_recebido,'A competência seguinte já tem cobrança ou transporte.');
             const futuras=await chamar(api+'?externalReference='+encodeURIComponent(id+'||'+previa.destino),{headers:ah});
             exigir(Array.isArray(futuras?.data) && !futuras.hasMore && futuras.data.every(f=>f.deleted || f.status==='REFUNDED'),'Já existe cobrança no Asaas para a competência seguinte.');
