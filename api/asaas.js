@@ -80,8 +80,8 @@ export default async function handler(req, res) {
     if (!leituraDatas && req.method !== 'POST') return res.status(405).json({ error: 'Método não permitido' });
 
     const { nomeInquilino, cpfInquilino, emailInquilino, valor, vencimento, descricao, externalReference, reciboBase64 } = leituraDatas ? req.query : req.body;
-    
-    const API_KEY = process.env.ASAAS_API_KEY; 
+
+    const API_KEY = process.env.ASAAS_API_KEY;
     const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_KEY;
 
     const SUPABASE_URL = 'https://uztsmkhlvoemjbbyebcr.supabase.co';
@@ -158,7 +158,7 @@ export default async function handler(req, res) {
             const aluguel=lanc.aluguel_mes??((c.data_inicio&&mes<=c.data_inicio.slice(0,7))||cent(lanc.aluguel_prop)>0?0:valorNaCompetencia(c,mes,'aluguel_base'));
             const previsto=[aluguel,lanc.aluguel_prop,lanc.cond_mes,lanc.iptu,lanc.bombeiro,lanc.seguro,lanc.outras_taxas].reduce((n,v)=>n+cent(v),299)-cent(lanc.desconto);
             const custos=cent(valorNaCompetencia(c,mes,'taxa_adm_fixa'))+(c.regra_seguro==='N'?cent(lanc.seguro):0);
-            if(!b||!req.body.linhasRecibo?.length||!req.body.boletoCond||b.total!==req.body.boletoCond.total||b.extra!==req.body.boletoCond.extra||b.vencimento!==req.body.boletoCond.vencimento||
+            if(!b||!/^\d{47}$/.test(b.linha||'')||Number(b.linha.slice(-10))!==b.total||!req.body.linhasRecibo?.length||!req.body.boletoCond||b.total!==req.body.boletoCond.total||b.extra!==req.body.boletoCond.extra||b.vencimento!==req.body.boletoCond.vencimento||
                !Number.isSafeInteger(b.total)||!Number.isSafeInteger(b.extra)||b.total<=0||b.extra<0||b.extra>b.total||lanc.transporte_recebido||
                cent(lanc.cond_mes)!==b.total-b.extra||lanc.cond_prop!=='Não'||!Number.isFinite(valor)||
                cent(valor)!==previsto||!Number.isSafeInteger(custos)||cent(valor)-299<b.total+custos)
@@ -247,7 +247,7 @@ export default async function handler(req, res) {
             headers: { 'access_token': API_KEY }
         });
         const searchResult = await searchCustomer.json();
-        
+
         if (searchResult.data && searchResult.data.length > 0) {
             asaasCustomerId = searchResult.data[0].id;
         } else {
@@ -290,7 +290,7 @@ export default async function handler(req, res) {
 
         await registrar(paymentResult,resumo);
         const linkFatura = paymentResult.invoiceUrl;
-        const ids = externalReference.split('||'); 
+        const ids = externalReference.split('||');
         const locacao_id = ids[0];
         const mes_ref = ids[1];
 
@@ -299,8 +299,8 @@ export default async function handler(req, res) {
              const supabaseUrl = `https://uztsmkhlvoemjbbyebcr.supabase.co/rest/v1/disparos_email`;
              const fila = await fetch(supabaseUrl, {
                  method: 'POST',
-                 headers: { 
-                     'apikey': SUPABASE_KEY, 
+                 headers: {
+                     'apikey': SUPABASE_KEY,
                      'Authorization': `Bearer ${SUPABASE_KEY}`,
                      'Content-Type': 'application/json',
                      'Prefer': 'return=minimal'
