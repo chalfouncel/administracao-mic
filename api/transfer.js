@@ -69,10 +69,11 @@ async function processarContrato(job,res) {
         let vDesconto = pM(lMes.desconto);
         let vTaxaAdm = pM(valorNaCompetencia(c,mesRef,'taxa_adm_fixa'));
         
+        const boleto=lMes.boleto_cond;
         let repassaCond = c.regra_condominio !== 'N'; 
         let repassaSeguro = c.regra_seguro !== 'N';
 
-        let valCondominioPix = repassaCond ? 0 : (vCondProp + vCondMes);
+        let valCondominioPix = boleto ? boleto.total/100 : repassaCond ? 0 : (vCondProp + vCondMes);
         let valSeguroMIC = repassaSeguro ? 0 : vSeguro;
         
         let totalReceitas = Math.round((vAlugProp + vAlugMes + vCondProp + vCondMes + vIptu + vBombeiro + vSeguro + vOutras - vDesconto) * 100) / 100;
@@ -81,6 +82,9 @@ async function processarContrato(job,res) {
         let valMIC = Math.round((vTaxaAdm + valSeguroMIC) * 100) / 100;
 
         const revisado = Boolean(lMes.transporte_recebido || lMes.reemissao);
+        if (boleto && (lMes.transporte_recebido || !Number.isSafeInteger(boleto.total) || boleto.total<=0 || !Number.isSafeInteger(boleto.extra) || boleto.extra<0 || boleto.extra>boleto.total ||
+            Math.round((vCondProp+vCondMes)*100)!==boleto.total-boleto.extra || valProprietario<0))
+            return res.status(409).json({error:'Confira a composição do boleto e o saldo do proprietário.'});
         if (revisado) {
             const cent = valor => Math.round(pM(valor) * 100);
             const soma = partes => partes.reduce((a,b) => a+b, 0);
@@ -106,14 +110,16 @@ async function processarContrato(job,res) {
                 const anterior = registro.transporte_recebido;
                 const herdado = anterior?.totalCentavos || 0;
                 const mic = cent(regras.taxaAdm) + (regras.regraSeguro === 'N' ? cent(registro.seguro) : 0);
-                const cond = regras.regraCondominio === 'N' ? cent(registro.cond_prop)+cent(registro.cond_mes) : 0;
-                const novas = [principal-herdado-mic-cond, mic, cond];
+                const reservaBoleto=registro.boleto_cond?.total||0;
+                const cond = !reservaBoleto && regras.regraCondominio === 'N' ? cent(registro.cond_prop)+cent(registro.cond_mes) : 0;
+                const novas = [principal-herdado-mic-cond-reservaBoleto, mic, cond];
                 if (novas.some(v=>!Number.isSafeInteger(v)||v<0)) throw new Error('Confira a composição do principal.');
                 const multa = previa?.multaCentavos || 0;
                 const juros = previa?.jurosCentavos || 0;
                 const comMulta = acrescer(novas,multa);
                 const comJuros = acrescer(novas,juros);
                 const partes = novas.map((v,i)=>comMulta[i]+comJuros[i]-v);
+                partes[2]+=reservaBoleto;
                 if (anterior) {
                     const origem = anterior.composicaoOrigem;
                     const primeira = origem.reemissao?.previa || anterior.previa;
@@ -128,7 +134,7 @@ async function processarContrato(job,res) {
             const partes = distribuir(lMes, {taxaAdm:valorNaCompetencia(c,mesRef,'taxa_adm_fixa'),regraSeguro:c.regra_seguro,
                 regraCondominio:c.regra_condominio}, Math.round(totalReceitas*100),lMes.reemissao?.previa);
             [valProprietario,valMIC,valCondominioPix] = partes.map(v=>v/100);
-            if ((valProprietario>0 && !c.pix_proprietario) || (valCondominioPix>0 && !c.pix_condominio))
+            if ((valProprietario>0 && !c.pix_proprietario) || (!boleto && valCondominioPix>0 && !c.pix_condominio))
                 throw new Error('Confira os dados de pagamento dos recebedores antes do repasse.');
         }
         // TRAVA DE SEGURANÇA BANCÁRIA: Verifica a fatura paga no Asaas antes de transferir
@@ -273,6 +279,17 @@ async function processarContrato(job,res) {
             if (!r.ok || (await r.json()).length !== 1) throw Error('Estado não confirmado. Recarregue e confira o repasse.');
             esperado = valor;
         }
+        if(boleto){
+            const p=faturasPagas[0];
+            const aDistribuir=Math.round((valProprietario+valMIC+valCondominioPix)*100);
+            if(p.status==='CONFIRMED')return res.status(202).json({pending:true,message:'Aguardando crédito do aluguel no Asaas.'});
+            const [r]=await filaRequest('/mic_boletos_cond?contrato=eq.'+idReg+'&mes=eq.'+mesRef,'GET');
+            if(!r||r.fatura!==p.id||p.status!=='RECEIVED'||p.refunds?.length||Number(r.total)!==boleto.total||
+              !Number.isFinite(p.netValue)||Math.round(p.netValue*100)<aDistribuir||
+              Math.round(p.value*100)!==aDistribuir+299||statusRepasse[mesRef+'_cond_asaas_id'])
+                return res.status(409).json({error:'Aluguel sem crédito suficiente ou reserva divergente.'});
+            valCondominioPix=0; // o boleto só sai pela autorização separada
+        }
         const propJaPago = statusRepasse[mesRef+'_prop']==='pago' || valProprietario<=0;
         const micJaPago = statusRepasse[mesRef+'_mic']==='pago' || valMIC<=0;
         const condJaPago = statusRepasse[mesRef+'_cond']==='pago' || valCondominioPix<=0;
@@ -290,8 +307,8 @@ async function processarContrato(job,res) {
             if (!balRes.ok) throw Error('Não foi possível conferir o saldo. Nenhuma nova ordem foi enviada nesta consulta.');
             if (balRes.ok) {
                 const balData = await balRes.json();
-                const saldoConta = typeof balData.balance === 'number' ? balData.balance : 0;
-                if (saldoConta < totalPendenteTransferir) {
+                const saldoConta = await saldoLivre(balData.balance);
+                if (Math.round(saldoConta*100) < Math.round(totalPendenteTransferir*100)) {
                     const msgSaldo = `BLOQUEIO PREVENTIVO: Saldo disponível no Asaas (R$ ${saldoConta.toFixed(2)}) insuficiente para cobrir o repasse total pendente deste imóvel (R$ ${totalPendenteTransferir.toFixed(2)}). Nenhuma transferência foi feita.`;
                     return res.status(409).json({error:msgSaldo});
                 }
@@ -376,6 +393,11 @@ async function filaRequest(path, method, body) {
     return texto?JSON.parse(texto):null;
 }
 
+async function saldoLivre(saldo) {
+    const reserva=await filaRequest('/rpc/mic_saldo_cond','POST',{});
+    if(!Number.isSafeInteger(reserva)||reserva<0||!Number.isFinite(saldo)) throw Error('Saldo reservado não confirmado.');
+    return (Math.round(saldo*100)-reserva)/100;
+}
 async function processarTaxaColetiva() {
     const lote = await filaRequest('/rpc/mic_reservar_taxa_lote','POST',{});
     if (!lote) return {disponivel:false};
@@ -394,6 +416,10 @@ async function processarTaxaColetiva() {
     try {
         const centavos=Number(lote.total_centavos);
         if (!Number.isSafeInteger(centavos) || centavos<=0) throw Error('Total inválido.');
+        if(emitir){
+            const bal=await fetch('https://api.asaas.com/v3/finance/balance',{headers,signal:AbortSignal.timeout(10000)});
+            if(!bal.ok||Math.round(await saldoLivre((await bal.json()).balance)*100)<centavos)throw Error('Saldo livre insuficiente após reservas de condomínio.');
+        }
         const opcoes=emitir ? {
             method:'POST', headers, signal:AbortSignal.timeout(16000),
             body:JSON.stringify({operationType:'PIX',value:centavos/100,pixAddressKey:chaveMic,pixAddressKeyType:'EMAIL',
