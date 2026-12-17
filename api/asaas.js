@@ -112,6 +112,9 @@ export default async function handler(req, res) {
             res.setHeader('Cache-Control','private, no-store');
             return res.status(200).json(await datasDoGerencial(c,estado,mes,externalReference,API_KEY));
         }
+        if (req.body?.acao==='conferir_pagamento') {
+            return await conferirPagamento({res,c,estado,mes,id,externalReference,tabela,headers,API_KEY});
+        }
         // O recibo original é identificado pela locação, competência e link da emissão.
         if (req.body.acao === 'ler_recibo') {
             const link = estado[mes+'_url'];
@@ -323,4 +326,61 @@ export default async function handler(req, res) {
     } catch (error) {
         return res.status(500).json({ error: error.message });
     }
+}
+
+
+async function conferirPagamento({res,c,estado,mes,id,externalReference,tabela,headers,API_KEY}) {
+    if (estado[mes+'_revisao'] || estado[mes+'_emissao']) {
+        return res.status(409).json({error:'Há uma emissão ou revisão em andamento para esta competência.'});
+    }
+    if (estado[mes]==='recebida') {
+        return res.status(200).json({recebida:true,mensagem:'O pagamento já está registrado no painel.'});
+    }
+    if (estado[mes]!=='aguardando_asaas') {
+        return res.status(409).json({error:'Esta competência não está aguardando pagamento no Asaas.'});
+    }
+
+    const faturaId=estado[mes+'_fatura_id'];
+    const link=estado[mes+'_url'];
+    if (!faturaId && !link) {
+        return res.status(409).json({error:'A cobrança não possui uma fatura vinculada para conferência.'});
+    }
+    const caminho=faturaId
+        ? '/'+encodeURIComponent(faturaId)
+        : '?externalReference='+encodeURIComponent(externalReference);
+    const consulta=await fetch('https://api.asaas.com/v3/payments'+caminho,{
+        headers:{access_token:API_KEY},signal:AbortSignal.timeout(10000)
+    });
+    if (!consulta.ok) {
+        return res.status(502).json({error:'O Asaas não retornou a cobrança. Confira a fatura oficial ou tente mais tarde.'});
+    }
+    const dados=await consulta.json();
+    const ativas=faturaId?[dados]:Array.isArray(dados.data)?dados.data.filter(f=>!f.deleted&&f.status!=='REFUNDED'):[];
+    const fatura=ativas[0];
+    if (dados.hasMore || ativas.length!==1 || !fatura?.id || fatura.deleted ||
+        fatura.externalReference!==externalReference ||
+        (faturaId?fatura.id!==faturaId:fatura.invoiceUrl!==link)) {
+        return res.status(409).json({error:'A fatura do Asaas não corresponde à cobrança ativa desta competência.'});
+    }
+    if (fatura.status!=='RECEIVED' || fatura.refunds?.length) {
+        return res.status(200).json({recebida:false,mensagem:'Status no Asaas: '+(fatura.status||'indisponível')+'. A baixa exige pagamento recebido, sem estorno.'});
+    }
+
+    const recibo=estado[mes+'_recibo'];
+    const valorInformado=fatura.originalValue??fatura.value;
+    if (!Number.isFinite(fatura.value) || fatura.value<=0 ||
+        (recibo?.id===fatura.id && Math.round(Number(recibo.valor)*100)!==Math.round(valorInformado*100))) {
+        return res.status(409).json({error:'O valor registrado no Asaas diverge do recibo da cobrança. Confira a fatura oficial.'});
+    }
+    const anterior=c.status_cobranca;
+    estado[mes]='recebida';
+    estado[mes+'_fatura_id']=fatura.id;
+    const q=new URLSearchParams({id:'eq.'+id,user_email:'eq.'+c.user_email,status_cobranca:'eq.'+anterior,select:'id'});
+    const baixa=await fetch(tabela+'?'+q,{
+        method:'PATCH',headers,body:JSON.stringify({status_cobranca:JSON.stringify(estado)})
+    });
+    if (!baixa.ok || (await baixa.json()).length!==1) {
+        return res.status(409).json({error:'O painel não confirmou a atualização. Atualize a página e confira novamente.'});
+    }
+    return res.status(200).json({recebida:true,mensagem:'Pagamento recebido no Asaas e registrado no painel.'});
 }
