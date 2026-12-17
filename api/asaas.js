@@ -1,3 +1,18 @@
+function reembolsoCondValido(c,mes,l,b) {
+    const v=l.cond_prop;
+    let p=0;
+    if(v!=='Não'){
+        if(typeof v!=='string'||!/^\d{1,12}(?:,\d{2})$|^\d{1,3}(?:\.\d{3})+,\d{2}$/.test(v))return false;
+        p=Math.round(Number(v.replace(/\./g,'').replace(',','.'))*100);
+    }
+    if(!Number.isSafeInteger(p)||p<0||(b.reembolso_prop??0)!==p)return false;
+    if(p===0)return true;
+    const d=String(c.data_inicio||''),[a,n,dia]=d.split('-').map(Number);
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(d)||dia<=1)return false;
+    const seguinte=n===12?(a+1)+'-01':a+'-'+String(n+1).padStart(2,'0');
+    return mes===seguinte;
+}
+
 function registrosReajuste(c) {
     return String(c.historico_reajuste || '').split('\n').filter(linha => linha.startsWith('IGPM_V1 '))
         .map(linha => JSON.parse(linha.slice(8)));
@@ -171,7 +186,7 @@ export default async function handler(req, res) {
                 return res.status(409).json({error:'Valor da cobrança diverge dos lançamentos salvos. Atualize antes de gerar.'});
             if((c.cond_boleto||b)&&(!b||!/^\d{47}$/.test(b.linha||'')||Number(b.linha.slice(-10))!==b.total||!req.body.linhasRecibo?.length||!req.body.boletoCond||b.total!==req.body.boletoCond.total||b.extra!==req.body.boletoCond.extra||b.vencimento!==req.body.boletoCond.vencimento||
                !Number.isSafeInteger(b.total)||!Number.isSafeInteger(b.extra)||b.total<=0||b.extra<0||b.extra>b.total||lanc.transporte_recebido||
-               cent(lanc.cond_mes)!==b.total-b.extra||lanc.cond_prop!=='Não'||!Number.isFinite(valor)||
+               cent(lanc.cond_mes)!==b.total-b.extra||!reembolsoCondValido(c,mes,lanc,b)||(b.reembolso_prop??0)!==(req.body.boletoCond.reembolso_prop??0)||!Number.isFinite(valor)||
                cent(valor)!==previsto||!Number.isSafeInteger(custos)||cent(valor)-299<b.total+custos))
               return res.status(409).json({error:'Confira o boleto, o aluguel disponível e a cota do proprietário antes de emitir.'});
         }
