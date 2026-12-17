@@ -1,6 +1,6 @@
 export default async function handler(req, res) {
     const authHeader = req.headers.authorization;
-    if (authHeader !== `Bearer ${process.env.CRON_SECRET}` && process.env.NODE_ENV === 'production') {
+    if (process.env.NODE_ENV === 'production' && (!process.env.CRON_SECRET || authHeader !== `Bearer ${process.env.CRON_SECRET}`)) {
         return res.status(401).json({ error: 'Não autorizado' });
     }
 
@@ -30,13 +30,14 @@ export default async function handler(req, res) {
 
         const hoje = new Date();
         hoje.setHours(0, 0, 0, 0);
-        let disparosFeitos = 0;
+        let disparosFeitos = 0, falhas=0;
 
         for (const item of pendentes) {
+            try {
             const asaasRes = await fetch(`https://api.asaas.com/v3/payments?externalReference=${encodeURIComponent(item.locacao_id + '||' + item.mes_ref)}`, {
                 headers: { 'access_token': ASAAS_API_KEY }
             });
-            if (!asaasRes.ok) continue;
+            if (!asaasRes.ok) {falhas++;continue;}
             const asaasData = await asaasRes.json();
             if (!Array.isArray(asaasData?.data) || asaasData.hasMore) continue;
 
@@ -127,7 +128,7 @@ export default async function handler(req, res) {
                     </div>`;
                 const resendRes = await fetch('https://api.resend.com/emails', {
                     method: 'POST',
-                    headers: { 'Authorization': `Bearer ${RESEND_API_KEY}`, 'Content-Type': 'application/json' },
+                    headers: { 'Authorization': `Bearer ${RESEND_API_KEY}`, 'Content-Type': 'application/json', 'Idempotency-Key': 'mic-cobranca-'+item.id+'-'+campoAtualizar },
                     body: JSON.stringify({
                         from: 'M&IC Cobrança <cobranca@miccorretores.com.br>',
                         to: item.email_inquilino,
@@ -153,16 +154,18 @@ export default async function handler(req, res) {
                     throw new Error("Erro na API da Resend: " + JSON.stringify(resendErro));
                 }
 
-                await fetch(`${SUPABASE_URL}/rest/v1/disparos_email?id=eq.${item.id}`, {
+                const baixa=await fetch(`${SUPABASE_URL}/rest/v1/disparos_email?id=eq.${item.id}`, {
                     method: 'PATCH',
                     headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}`, 'Content-Type': 'application/json' },
                     body: JSON.stringify({ [campoAtualizar]: true })
                 });
+                if(!baixa.ok)throw Error('Envio feito; baixa do e-mail não confirmada.');
                 disparosFeitos++;
             }
+            } catch(e){falhas++;console.warn("E-mail pendente para registro",item.id);}
         }
 
-        return res.status(200).json({ success: true, disparos: disparosFeitos });
+        return res.status(200).json({ success: falhas===0, disparos: disparosFeitos, falhas });
     } catch (error) {
         console.error("ERRO CRÍTICO DETETADO:", error.message);
         return res.status(500).json({ error: error.message });
