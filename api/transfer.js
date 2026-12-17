@@ -142,8 +142,11 @@ async function processarContrato(job,res) {
         const paySearchRes = await fetch(`https://api.asaas.com/v3/payments?externalReference=${encodeURIComponent(extRef)}`, {
             headers: { 'access_token': ASAAS_KEY }
         });
+        if(!paySearchRes.ok)throw Error('Consulta do recebimento indisponível. Nova tentativa automática.');
         const paySearchData = await paySearchRes.json();
         const faturasPagas = (paySearchData.data || []).filter(p => p.status === 'RECEIVED' || p.status === 'CONFIRMED');
+        if(paySearchRes.ok && !paySearchData.hasMore && faturasPagas.length===1 && faturasPagas[0].status==='CONFIRMED')
+            return res.status(202).json({pending:true,message:'Aguardando crédito efetivo no Asaas.'});
 
         if (revisado) {
             const status = JSON.parse(c.status_cobranca || '{}');
@@ -157,7 +160,7 @@ async function processarContrato(job,res) {
 
         const cobrancas = JSON.parse(c.status_cobranca || '{}');
         if (!paySearchRes.ok || paySearchData.hasMore || faturasPagas.length !== 1 ||
-            faturasPagas[0].deleted || faturasPagas[0].externalReference !== extRef ||
+            faturasPagas[0].deleted || faturasPagas[0].refunds?.length || faturasPagas[0].billingType==='RECEIVED_IN_CASH' || faturasPagas[0].externalReference !== extRef ||
             cobrancas[mesRef] !== 'recebida' || cobrancas[mesRef+'_revisao'] ||
             (cobrancas[mesRef+'_fatura_id'] && cobrancas[mesRef+'_fatura_id'] !== faturasPagas[0].id)) {
             return res.status(409).json({error:'Pagamento não confirmado para esta competência.'});
@@ -166,13 +169,15 @@ async function processarContrato(job,res) {
             const valorPagoLiquidoCob = Math.round((faturasPagas[0].value - 2.99) * 100) / 100;
             const somaSaidas = Math.round((valProprietario + valMIC + valCondominioPix) * 100) / 100;
 
-            if (Math.abs(somaSaidas - valorPagoLiquidoCob) > 0.05) {
+            if (![valProprietario,valMIC,valCondominioPix].every(v=>Number.isFinite(v)&&v>=0) ||
+                !Number.isFinite(faturasPagas[0].netValue)||Math.round(faturasPagas[0].netValue*100)<Math.round(somaSaidas*100) ||
+                Math.round(somaSaidas*100)!==Math.round(valorPagoLiquidoCob*100)) {
                 const msgDiv = `BLOQUEIO DE SEGURANÇA: Soma dos repasses (R$ ${somaSaidas.toFixed(2)}) diverge do valor pago pelo inquilino sem tarifa (R$ ${valorPagoLiquidoCob.toFixed(2)}). Verifique a aba Taxas Condominiais.`;
                 return res.status(409).json({error:msgDiv});
             }
         }
 
-        async function executeTransfer(value, rawKey, titular, desc) {
+        async function executeTransfer(value, rawKey, titular, desc, referencia) {
             if (!rawKey || value <= 0) throw Error('Destino ou valor inválido.');
 
             const cleanKey = String(rawKey).trim();
@@ -246,8 +251,9 @@ async function processarContrato(job,res) {
                 };
             }
 
+            payloadTransf.externalReference=referencia;
             const transferRes = await fetch('https://api.asaas.com/v3/transfers', {
-                method: 'POST',
+                method: 'POST',signal:AbortSignal.timeout(12000),
                 headers: { 'Content-Type': 'application/json', 'access_token': ASAAS_KEY },
                 body: JSON.stringify(payloadTransf)
             });
@@ -260,6 +266,7 @@ async function processarContrato(job,res) {
                 // (inclusive suspeita de duplicidade) precisam de conciliação.
                 return { success:false, recusada:transferRes.status===401 && !transferData.id, error:erroMsg };
             }
+            if (transferData.externalReference && transferData.externalReference!==referencia) return {success:false,error:'Referência bancária divergente. Conferir ordem.'};
             if (!transferData.id) return { success: false, error: "Falha desconhecida no banco Asaas." };
             return { success: true, id: transferData.id, status:transferData.status };
         }
@@ -310,7 +317,7 @@ async function processarContrato(job,res) {
                 const saldoConta = await saldoLivre(balData.balance);
                 if (Math.round(saldoConta*100) < Math.round(totalPendenteTransferir*100)) {
                     const msgSaldo = `BLOQUEIO PREVENTIVO: Saldo disponível no Asaas (R$ ${saldoConta.toFixed(2)}) insuficiente para cobrir o repasse total pendente deste imóvel (R$ ${totalPendenteTransferir.toFixed(2)}). Nenhuma transferência foi feita.`;
-                    return res.status(409).json({error:msgSaldo});
+                    return res.status(202).json({pending:true,message:msgSaldo});
                 }
             }
         }
@@ -356,7 +363,7 @@ async function processarContrato(job,res) {
             }
             statusRepasse[campo]='conferir';
             await gravar();
-            const envio=await executeTransfer(valor,chave,titular,descricao);
+            const envio=await executeTransfer(valor,chave,titular,descricao,'mic-repasse-'+idReg+'-'+mesRef+'-'+tipo);
             if (!envio.success) {
                 if (envio.recusada) statusRepasse[campo]='pendente';
                 statusRepasse[mesRef+'_erro']=envio.error;
