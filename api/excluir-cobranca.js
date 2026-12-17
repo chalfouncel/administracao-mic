@@ -46,6 +46,7 @@ export default async function handler(req, res) {
         if (locacao?.user_email?.toLowerCase() !== usuario.email.toLowerCase())
             return res.status(403).json({error:'Operação restrita ao responsável pela locação.'});
         const estado=objeto(locacao.status_cobranca);
+        if(estado[mes_ref]==='estorno')return res.status(409).json({error:'Estorno em conferência. Exclusão bloqueada.'});
         const chave = mes_ref + '_revisao';
         const pendencia = estado[chave];
         const referencia = locacao_id + '||' + mes_ref;
