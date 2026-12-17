@@ -133,6 +133,7 @@ export default async function handler(req, res) {
             res.setHeader('Cache-Control','private, no-store');
             return res.status(200).json(await datasDoGerencial(c,estado,mes,externalReference,API_KEY));
         }
+        if(estado[mes]==='estorno')return res.status(409).json({error:'Estorno em conferência. Verifique a fatura no Asaas.'});
         if (req.body?.acao==='conferir_pagamento') {
             return await conferirPagamento({res,c,estado,mes,id,externalReference,tabela,headers,API_KEY});
         }
@@ -436,7 +437,7 @@ async function conciliarCobrancas(){
             const [c]=await call('/locacoes?id=eq.'+encodeURIComponent(job.contrato)+'&select=id,status_cobranca');
             const mes=job.mes, ref=job.contrato+'||'+mes, s=JSON.parse(c?.status_cobranca||'{}'), reserva=s[mes+'_emissao'];
             const id=s[mes+'_fatura_id'],link=s[mes+'_url'];
-            if(s[mes+'_revisao']||s[mes]==='transportada'||s[mes]==='recebida'){situacao='ignorada';return}
+            if(s[mes]==='estorno'||s[mes+'_revisao']||s[mes]==='transportada'||s[mes]==='recebida'){situacao='ignorada';return}
             if(!reserva&&s[mes]!=='aguardando_asaas'){situacao='ignorada';return}
             if(!reserva&&!id&&!link){situacao='sem_vinculo';return}
             const url=api+'/payments'+(id?'/'+encodeURIComponent(id):'?externalReference='+encodeURIComponent(ref));
