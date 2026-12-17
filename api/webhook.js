@@ -15,6 +15,38 @@ export default async function handler(req, res) {
         const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_KEY;
         const RESEND_KEY = process.env.RESEND_API_KEY;
 
+        const tipos = new Map([['PAYMENT_REFUND_IN_PROGRESS',1],['PAYMENT_PARTIALLY_REFUNDED',2],['PAYMENT_REFUNDED',3]]);
+        if(tipos.has(payload?.event)) {
+            const p=payload.payment;
+            const ref=/^([\w-]+)\|\|(\d{4}-(?:0[1-9]|1[0-2]))$/.exec(p?.externalReference||'');
+            if(!ref)return res.status(200).json({received:true,estornoAplicado:false,motivo:'Sem referência MIC'});
+            if(!p.id||typeof p.id!=='string')throw Error('Estorno sem fatura');
+            const [,id,m]=ref, key=m+'_estorno';
+            const url=SUPABASE_URL+'/rest/v1/locacoes';
+            const headers={apikey:SUPABASE_KEY,Authorization:'Bearer '+SUPABASE_KEY,'Content-Type':'application/json',Prefer:'return=representation'};
+            for(let i=0;i<3;i++){
+                const r=await fetch(url+'?id=eq.'+id+'&select=id,status_cobranca',{headers,signal:AbortSignal.timeout(5000)});
+                if(!r.ok)throw Error('Consulta indisponível');
+                const [c]=await r.json();
+                if(!c)throw Error('Contrato não localizado');
+                const s=JSON.parse(c.status_cobranca||'{}'), ativo=s[m+'_fatura_id']||s[m+'_recibo']?.id;
+                if(!ativo && s[m+'_emissao'])throw Error('Emissão em curso');
+                if(ativo?ativo!==p.id:(!p.invoiceUrl||s[m+'_url']!==p.invoiceUrl))
+                    return res.status(200).json({received:true,estornoAplicado:false,motivo:'Fatura não vinculada'});
+                const anterior=s[key];
+                if(anterior?.id===p.id && s[m]==='estorno' && tipos.get(anterior.evento)>=tipos.get(payload.event))
+                    return res.status(200).json({received:true,estornoAplicado:true,repetido:true});
+                s[key]={id:p.id,evento:payload.event,eventoId:payload.id,data:payload.dateCreated,registrado:new Date().toISOString(),
+                    estadoAnterior:anterior?.estadoAnterior||s[m]};
+                s[m]='estorno';s[m+'_fatura_id']=p.id;
+                const query=new URLSearchParams({id:'eq.'+id,status_cobranca:'eq.'+c.status_cobranca,select:'id'});
+                const patch=await fetch(url+'?'+query,{method:'PATCH',headers,body:JSON.stringify({status_cobranca:JSON.stringify(s)}),signal:AbortSignal.timeout(5000)});
+                if(!patch.ok)throw Error('Falha ao registrar estorno');
+                if((await patch.json()).length===1)return res.status(200).json({received:true,estornoAplicado:true});
+            }
+            throw Error('Conflito ao registrar estorno');
+        }
+
         // O recebimento só é reconhecido quando há crédito (ou baixa manual identificada).
         if (payload?.event === 'PAYMENT_RECEIVED' || payload?.event === 'PAYMENT_CONFIRMED') {
             const p=payload.payment;
