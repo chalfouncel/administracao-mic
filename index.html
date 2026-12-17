@@ -1303,7 +1303,7 @@ function conferirCond(i){
  }catch(e){msg.textContent=e.message}finally{btn.disabled=false}
  };
 }
-  setInterval(()=>{if(!document.hidden&&getLocalSession()?.access_token&&document.querySelector('#tab-boletos.active')&&!document.getElementById('cond-modal').open)void buscarCond()},60000);
+  setInterval(()=>{if(!document.hidden&&getLocalSession()?.access_token&&document.querySelector('#tab-boletos.active,#tab-repasse.active,#tab-resumo_gerencial.active')&&!document.getElementById('cond-modal').open)void buscarCond()},60000);
   function setTab(name, btn) {
     document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
     document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
@@ -2530,7 +2530,7 @@ function valorNaCompetencia(c, mes, campo) {
       const c = contratosDB.find(x => String(x.id || x._tempId) === String(idReg));
       if (!c.cpf_inquilino || !c.email_inquilino) { alert('Erro: Preencha o CPF e o E-mail do Inquilino na aba Imóveis.'); return; }
 
-      const valorTotal = valorTotalBase + 2.99; 
+      const valorTotal = (Math.round(valorTotalBase*100)+299)/100; 
       const mesRef = document.getElementById('filtro-mes').value; 
       const vMes = getVariaveisMes(c, mesRef);
       if(c.cond_boleto&&!registroCond(c,mesRef))return alert('Lance o boleto em Taxas Condominiais antes de emitir.');
@@ -2888,7 +2888,7 @@ function valorNaCompetencia(c, mes, campo) {
          let sC = {}; try{ sC = JSON.parse(c.status_cobranca || '{}'); }catch(e){}
          let sR = {}; try{ sR = JSON.parse(c.status_repasse || '{}'); }catch(e){}
          const emAndamento = (sC[mesRef] === 'aguardando_asaas' || sC[mesRef] === 'recebida') && sR[mesRef] !== 'recebida';
-         return isMarcado || emAndamento;
+         return isMarcado || emAndamento || Boolean(sC[mesRef+'_emissao']);
      });
 
      if(marcados.length === 0) return alert('Nenhum imóvel disponível para envio.');
@@ -3046,7 +3046,7 @@ function valorNaCompetencia(c, mes, campo) {
       let sC = {}; try{ sC = JSON.parse(c.status_cobranca || '{}'); }catch(e){}
       let sR = {}; try{ sR = JSON.parse(c.status_repasse || '{}'); }catch(e){}
       const emAndamento = (sC[mesRef] === 'aguardando_asaas' || sC[mesRef] === 'recebida') && sR[mesRef] !== 'recebida';
-      return isMarcado || emAndamento;
+      return isMarcado || emAndamento || Boolean(sC[mesRef+'_emissao']);
     });
 
     if (contratosExibir.length === 0) { container.innerHTML = '<div style="grid-column: 1/-1; text-align:center; padding:20px;">Nenhum imóvel pendente de cobrança ou marcado.</div>'; return; }
@@ -3075,6 +3075,11 @@ function valorNaCompetencia(c, mes, campo) {
       }
       const estado = JSON.parse(c.status_cobranca || '{}');
       const link = estado[mesRef+'_url'];
+      if(estado[mesRef+'_emissao']){
+          const card=document.createElement('div');card.className='card';
+          card.textContent=(c.inquilino||'')+' — Emissão em conferência automática. Não gere outra fatura enquanto a ordem anterior não for identificada no Asaas.';
+          container.appendChild(card);return;
+      }
       if (link || ['aguardando_asaas','recebida'].includes(estado[mesRef])) {
           const slot = 'emitida-'+idReg;
           container.insertAdjacentHTML('beforeend','<div class="card" id="'+slot+'" style="width:100%;max-width:460px;margin:0 auto"></div>');
@@ -3173,6 +3178,22 @@ function valorNaCompetencia(c, mes, campo) {
       finally { consultandoFila=false; }
   }
   setInterval(()=>{if (!document.hidden) void lerFilaRepasse();},15000);
+  let micConsultandoCobrancas=false;
+  async function atualizarStatusFinanceiro(){
+      if(micConsultandoCobrancas||document.hidden||!getLocalSession()?.access_token||
+          !document.querySelector('#tab-resumo_cobranca.active,#tab-repasse.active,#tab-resumo_gerencial.active')||
+          document.getElementById('cond-modal')?.open||isLoadingImoveis)return;
+      micConsultandoCobrancas=true;
+      try{
+          const r=await supabaseFetchWithRefresh('/rest/v1/locacoes?select=id,status_cobranca,status_repasse');
+          if(!r.ok)return;
+          const atuais=new Map((await r.json()).map(c=>[String(c.id),c]));
+          if(contratosDB.some(c=>{const n=atuais.get(String(c.id));return n&&(n.status_cobranca!==c.status_cobranca||n.status_repasse!==c.status_repasse)}))
+              await carregarImoveis(false);
+      }catch(e){console.warn('Atualização financeira indisponível. Nova tentativa automática.');}
+      finally{micConsultandoCobrancas=false;}
+  }
+  setInterval(()=>void atualizarStatusFinanceiro(),30000);
 
   async function autorizarFila(ids,mes,coletivo=false) {
       const keys=ids.map(id=>id+'|'+mes);
@@ -3269,7 +3290,7 @@ function valorNaCompetencia(c, mes, campo) {
       let sC = {}; try{ sC = JSON.parse(c.status_cobranca || '{}'); }catch(e){}
       let sR = {}; try{ sR = JSON.parse(c.status_repasse || '{}'); }catch(e){}
       const emAndamento = (sC[mesRef] === 'aguardando_asaas' || sC[mesRef] === 'recebida') && sR[mesRef] !== 'recebida';
-      return isMarcado || emAndamento;
+      return isMarcado || emAndamento || Boolean(sC[mesRef+'_emissao']) || (sC[mesRef]==='recebida' && Boolean(registroCond(c,mesRef)));
     });
 
     if (contratosExibir.length === 0) { container.innerHTML = '<div style="grid-column: 1/-1; text-align:center; color:#64748b; padding:20px;">Nenhum imóvel pendente de repasse ou marcado.</div>'; return; }
@@ -3333,7 +3354,7 @@ function valorNaCompetencia(c, mes, campo) {
       let isCobrancaPaga = statusCob[mesRef] === 'recebida';
       let isRepasseFeito = statusRep[mesRef] === 'recebida';
       const tituloValorRepasse = isRepasseFeito ? 'TOTAL REPASSADO' : 'VALOR DO REPASSE';
-      const situacaoTextoRepasse = isRepasseFeito ? 'Repasse confirmado no sistema' : 'Repasse ainda não confirmado';
+      const situacaoTextoRepasse = isRepasseFeito ? (boletoMes && reservasCond.get(chaveCond(c,mesRef))?.estado!=='pago' ? 'Pix confirmado; boleto ainda não confirmado' : 'Repasse confirmado no sistema') : 'Repasse ainda não confirmado';
       let texto = [
           '*DEMONSTRATIVO DE REPASSE*', '',
           'Olá, *' + (c.proprietario || 'proprietário(a)') + '*!', '',
@@ -3373,7 +3394,7 @@ function valorNaCompetencia(c, mes, campo) {
       } else if (isCobrancaPaga && !isRepasseFeito) {
           acaoHtml = `<button id="btn-transf-${idReg}" class="btn btn-gold" style="width:100%; padding: 12px; font-size: 0.9rem;" onclick="realizarTransferencias('${idReg}')">${['prop','mic','cond'].some(tipo => statusRep[mesRef+'_'+tipo] === 'enviado') ? 'Acompanhar e continuar repasse' : boletoMes?.linha ? 'Repassar e pagar condomínio' : '💸 Realizar Transferências Automáticas'}</button>`;
       } else {
-          acaoHtml = `<div style="text-align:center; padding:12px; color:#166534; font-size:0.9rem; font-weight:bold; border-top: 1px dashed #22c55e; margin-top: 10px;">✅ Transferências Concluídas!</div>`;
+          acaoHtml = `<div style="text-align:center; padding:12px; color:#166534; font-size:0.9rem; font-weight:bold; border-top: 1px dashed #22c55e; margin-top: 10px;">✅ ${boletoMes&&!podeEnviar?'Pix concluídos. Aguardar boleto.':'Transferências Concluídas!'}</div>`;
       }
 
       if(podeRetomar)acaoHtml+='<button class="btn btn-gold" onclick="realizarTransferencias(\''+idReg+'\')">Autorizar só o boleto</button>';
@@ -3555,7 +3576,7 @@ function valorNaCompetencia(c, mes, campo) {
       for (const c of ativos) {
           let cob={},rep={};
           try {cob=JSON.parse(c.status_cobranca || '{}');rep=JSON.parse(c.status_repasse || '{}');} catch {}
-          if(rep[mesRef]==='recebida') concluidos.add(c);
+          if(rep[mesRef]==='recebida'&&(!registroCond(c,mesRef)||reservasCond.get(chaveCond(c,mesRef))?.estado==='pago')) concluidos.add(c);
           if(cob[mesRef]==='recebida' || rep[mesRef]==='recebida') horarios.set(c,datasContrato(c,mesRef));
       }
       function ordem(c) {
@@ -3604,7 +3625,7 @@ function valorNaCompetencia(c, mes, campo) {
           let repStatus = sR[mesRef] || 'pendente';
           let erroMsg = sR[`${mesRef}_erro`] || '';
 
-          if (repStatus !== 'recebida' && cobStatus !== 'transportada') todosRepassesOk = false;
+          if (cobStatus !== 'transportada' && (repStatus !== 'recebida'||(boletoMes&&reservasCond.get(chaveCond(c,mesRef))?.estado!=='pago'))) todosRepassesOk = false;
 
           let badgeCob = `<span style="background:#fef9c3; color:#a16207; padding:4px 8px; border-radius:4px; font-size:0.75rem; font-weight:bold;">⏳ Pendente</span>`;
           if (cobStatus === 'aguardando_asaas') badgeCob = `<span style="background:#fef08a; color:#a16207; padding:4px 8px; border-radius:4px; font-size:0.75rem; font-weight:bold;">⏳ Link Gerado (Asaas)</span>`;
@@ -3628,7 +3649,8 @@ if (cobStatus === 'recebida' && repStatus !== 'recebida') {
     corGeral = '#a16207';
 }
 if (repStatus === 'recebida') { 
-    repGeralStatus = boletoMes?'Pix concluídos':'Concluído no Asaas'; bgGeral = '#dcfce7'; corGeral = '#166534'; iconeRep = '✅'; 
+    const boletoPendente=boletoMes&&reservasCond.get(chaveCond(c,mesRef))?.estado!=='pago';
+    repGeralStatus = boletoPendente?'Pix concluídos — boleto pendente':'Concluído no Asaas'; bgGeral = boletoPendente?'#fef08a':'#dcfce7'; corGeral = boletoPendente?'#a16207':'#166534'; iconeRep = '✅'; 
 }
 
 let stPropIcon = (repStatus === 'recebida' || sR[`${mesRef}_prop`] === 'pago') ? '✅' : '⏳';
@@ -3638,7 +3660,7 @@ let stCondIcon = (repStatus === 'recebida' || sR[`${mesRef}_cond`] === 'pago') ?
 let badgeRep = `
 <div style="background:${bgGeral}; color:${corGeral}; padding:4px; border-radius:4px; font-size:0.75rem; font-weight:bold; margin-bottom: 6px;">
     ${iconeRep} ${repGeralStatus}
-    ${repStatus==='recebida'?legendaData(horarios.get(c),'repasse'):''}
+    ${repStatus==='recebida'?(boletoMes?'<small>Último Pix</small>':'')+legendaData(horarios.get(c),'repasse'):''}
 </div>
 <div style="text-align: left; font-size: 0.7rem; line-height: 1.4; color: #475569; background: #f8fafc; padding: 4px; border: 1px solid #e2e8f0; border-radius: 4px;">
     <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin:0;"><span style="flex:1;">${stPropIcon} Proprietário:</span> <strong>${fmtMoeda(valProprietario)}</strong> ${botaoWhatsAppRecebedor(c,mesRef,'prop',valProprietario)}</div>
