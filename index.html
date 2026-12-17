@@ -2947,6 +2947,27 @@ function valorNaCompetencia(c, mes, campo) {
       }
       const aviso = elemento(box,'p',recebidoEmDinheiro(estado, mesRef)?'✅ Recebido em dinheiro':pago?'✅ Recebido via Asaas':'⏳ Aguardando confirmação do Asaas...');
       if (pago) aviso.style.color='#166534';
+      if (!pago && estado[mesRef]==='aguardando_asaas') {
+          botao('Conferir pagamento no Asaas','btn-dark',async b=>{
+              b.disabled=true;
+              aviso.textContent='Consultando a fatura ativa no Asaas…';
+              try {
+                  const resposta=await fetch('/api/asaas',{
+                      method:'POST',
+                      headers:{Authorization:'Bearer '+(getLocalSession()?.access_token||''),'Content-Type':'application/json'},
+                      body:JSON.stringify({acao:'conferir_pagamento',externalReference:idReg+'||'+mesRef})
+                  });
+                  const dados=await resposta.json();
+                  if(!resposta.ok)throw Error(dados.error||'Falha ao conferir o pagamento.');
+                  aviso.textContent=dados.mensagem;
+                  if(dados.recebida)await carregarImoveis();
+              } catch(erro) {
+                  aviso.textContent=erro.message;
+              } finally {
+                  b.disabled=false;
+              }
+          });
+      }
       const status = elemento(recibo,'p','Carregando recibo da emissão…');
       try {
           let r = estado[mesRef+'_recibo'];
