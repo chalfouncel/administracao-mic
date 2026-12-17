@@ -70,6 +70,12 @@ async function datasDoGerencial(c,estado,mes,ref,key) {
 
 
 export default async function handler(req, res) {
+    if(req.method==='POST'&&req.body?.acao==='conciliar_cobrancas'){
+        const secret=process.env.REPASSE_WORKER_SECRET;
+        if(!secret||secret.length<32||req.headers.authorization!=='Bearer '+secret)return res.status(403).json({error:'Acesso negado.'});
+        try{return res.status(200).json(await conciliarCobrancas());}
+        catch(e){console.error('Conciliação:',e.message);return res.status(503).json({error:'Conciliação indisponível.'});}
+    }
     // Mantém a sua proteção original de origem, agora incluindo seu domínio
     const origin = req.headers.origin || req.headers.referer || '';
     if (!origin.includes("vercel.app") && !origin.includes("localhost") && !origin.includes("miccorretores.com.br")) {
@@ -101,7 +107,7 @@ export default async function handler(req, res) {
             return res.status(403).json({error:'Conclua a autenticação em duas etapas.'});
         const tabela = SUPABASE_URL+'/rest/v1/locacoes';
         const headers={apikey:SUPABASE_KEY,Authorization:'Bearer '+SUPABASE_KEY,'Content-Type':'application/json',Prefer:'return=representation'};
-        const leitura=await fetch(tabela+'?id=eq.'+id+'&select=id,user_email,status_cobranca,status_repasse,historico_reajuste,cond_boleto,lancamentos_mensais,taxa_adm_fixa,regra_seguro,aluguel_base,data_inicio',{headers});
+        const leitura=await fetch(tabela+'?id=eq.'+id+'&select=id,user_email,status_cobranca,status_repasse,historico_reajuste,cond_boleto,lancamentos_mensais,taxa_adm_fixa,regra_seguro,aluguel_base,data_inicio,cpf_inquilino',{headers});
         if (!leitura.ok) throw Error('Falha ao ler locação.');
         const [c]=await leitura.json();
         if (!c) return res.status(404).json({error:'Locação não encontrada.'});
@@ -156,21 +162,30 @@ export default async function handler(req, res) {
             req.body.historicoReajuste !== c.historico_reajuste)
             return res.status(409).json({error:'Os valores foram reajustados. Atualize a página antes de emitir.'});
         const lanc=JSON.parse(c.lancamentos_mensais||'{}')[mes]||{}, b=lanc.boleto_cond;
-        if(c.cond_boleto||b){
+        {
             const cent=v=>Math.round(100*(typeof v==='number'?v:/^(?:não|nao)?$/i.test(String(v??''))?0:Number(String(v).replace(/\./g,'').replace(',','.'))));
-            const aluguel=lanc.aluguel_mes??((c.data_inicio&&mes<=c.data_inicio.slice(0,7))||cent(lanc.aluguel_prop)>0?0:valorNaCompetencia(c,mes,'aluguel_base'));
-            const previsto=[aluguel,lanc.aluguel_prop,lanc.cond_mes,lanc.iptu,lanc.bombeiro,lanc.seguro,lanc.outras_taxas].reduce((n,v)=>n+cent(v),299)-cent(lanc.desconto);
+            const aluguel=lanc.aluguel_mes??((c.data_inicio&&mes<=c.data_inicio.slice(0,7))||(!/^(?:não|nao)?$/i.test(String(lanc.aluguel_prop??'')))?0:valorNaCompetencia(c,mes,'aluguel_base'));
+            const previsto=[aluguel,lanc.aluguel_prop,lanc.cond_prop,lanc.cond_mes,lanc.iptu,lanc.bombeiro,lanc.seguro,lanc.outras_taxas].reduce((n,v)=>n+cent(v),299)-cent(lanc.desconto);
             const custos=cent(valorNaCompetencia(c,mes,'taxa_adm_fixa'))+(c.regra_seguro==='N'?cent(lanc.seguro):0);
-            if(!b||!/^\d{47}$/.test(b.linha||'')||Number(b.linha.slice(-10))!==b.total||!req.body.linhasRecibo?.length||!req.body.boletoCond||b.total!==req.body.boletoCond.total||b.extra!==req.body.boletoCond.extra||b.vencimento!==req.body.boletoCond.vencimento||
+            if(!lanc.reemissao && !lanc.transporte_recebido && (!Number.isSafeInteger(previsto)||cent(valor)!==previsto))
+                return res.status(409).json({error:'Valor da cobrança diverge dos lançamentos salvos. Atualize antes de gerar.'});
+            if((c.cond_boleto||b)&&(!b||!/^\d{47}$/.test(b.linha||'')||Number(b.linha.slice(-10))!==b.total||!req.body.linhasRecibo?.length||!req.body.boletoCond||b.total!==req.body.boletoCond.total||b.extra!==req.body.boletoCond.extra||b.vencimento!==req.body.boletoCond.vencimento||
                !Number.isSafeInteger(b.total)||!Number.isSafeInteger(b.extra)||b.total<=0||b.extra<0||b.extra>b.total||lanc.transporte_recebido||
                cent(lanc.cond_mes)!==b.total-b.extra||lanc.cond_prop!=='Não'||!Number.isFinite(valor)||
-               cent(valor)!==previsto||!Number.isSafeInteger(custos)||cent(valor)-299<b.total+custos)
+               cent(valor)!==previsto||!Number.isSafeInteger(custos)||cent(valor)-299<b.total+custos))
               return res.status(409).json({error:'Confira o boleto, o aluguel disponível e a cota do proprietário antes de emitir.'});
         }
+        if(typeof valor!=='number'||!Number.isFinite(valor)||valor<=0||!/^\d{4}-\d{2}-\d{2}$/.test(vencimento||'')||
+            !nomeInquilino||!/^\d{11}$|^\d{14}$/.test(String(cpfInquilino||'').replace(/\D/g,'')))
+            return res.status(400).json({error:'Dados de emissão incompletos ou inválidos.'});
+        if(c.cpf_inquilino && String(c.cpf_inquilino).replace(/\D/g,'')!==String(cpfInquilino).replace(/\D/g,''))
+            return res.status(409).json({error:'CPF divergente do cadastro salvo.'});
         let esperado=c.status_cobranca;
         async function gravar(){
             const q=new URLSearchParams({id:'eq.'+id,user_email:'eq.'+c.user_email,status_cobranca:esperado==null?'is.null':'eq.'+esperado,historico_reajuste:c.historico_reajuste==null?'is.null':'eq.'+c.historico_reajuste,select:'id'});
-            if(b)q.set('lancamentos_mensais','eq.'+c.lancamentos_mensais);
+            q.set('lancamentos_mensais',c.lancamentos_mensais==null?'is.null':'eq.'+c.lancamentos_mensais);
+            q.set('aluguel_base',c.aluguel_base==null?'is.null':'eq.'+c.aluguel_base);
+            if(c.cpf_inquilino!=null)q.set('cpf_inquilino','eq.'+c.cpf_inquilino);
             const novo=JSON.stringify(estado);
             const r=await fetch(tabela+'?'+q,{method:'PATCH',headers,body:JSON.stringify({status_cobranca:novo})});
             if (!r.ok || (await r.json()).length!==1) throw Error('Outra operação alterou a cobrança. Atualize o painel e confira.');
@@ -245,10 +260,11 @@ export default async function handler(req, res) {
 
         // 1. Procurar ou Criar o Cliente no Asaas (Para não duplicar cadastros)
         let asaasCustomerId;
-        const searchCustomer = await fetch(`https://api.asaas.com/v3/customers?cpfCnpj=${cpfInquilino}`, {
+        const searchCustomer = await fetch(`https://api.asaas.com/v3/customers?cpfCnpj=${encodeURIComponent(String(cpfInquilino).replace(/\D/g,''))}`, {
             method: 'GET',
             headers: { 'access_token': API_KEY }
         });
+        if(!searchCustomer.ok)return res.status(502).json({error:'Consulta de cliente indisponível. Nenhuma cobrança emitida.'});
         const searchResult = await searchCustomer.json();
 
         if (searchResult.data && searchResult.data.length > 0) {
@@ -257,7 +273,7 @@ export default async function handler(req, res) {
             const createCustomer = await fetch('https://api.asaas.com/v3/customers', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'access_token': API_KEY },
-                body: JSON.stringify({ name: nomeInquilino, cpfCnpj: cpfInquilino })
+                body: JSON.stringify({ name: nomeInquilino, cpfCnpj: String(cpfInquilino).replace(/\D/g,'') })
             });
             const createResult = await createCustomer.json();
             if (!createCustomer.ok) throw new Error('Falha ao criar cliente no Asaas.');
@@ -274,7 +290,7 @@ export default async function handler(req, res) {
                 return res.status(400).json({error:'Recibo inválido. Reabra a aba Cobrança.'});
             resumo={nome:nomeInquilino,valor,vencimento,linhas};
         }
-        estado[reserva]={inicio:new Date().toISOString(),valor,vencimento};
+        estado[reserva]={inicio:new Date().toISOString(),valor,vencimento,cliente:asaasCustomerId,resumo:resumo||null};
         await gravar();
         const createPayment = await fetch('https://api.asaas.com/v3/payments', {
             method: 'POST',
@@ -298,7 +314,8 @@ export default async function handler(req, res) {
         const mes_ref = ids[1];
 
         // 3. Gravar na nova tabela 'disparos_email' do Supabase
-        if (reciboBase64 && emailInquilino) {
+        if (emailInquilino && (reciboBase64 || resumo)) {
+             try {
              const supabaseUrl = `https://uztsmkhlvoemjbbyebcr.supabase.co/rest/v1/disparos_email`;
              const fila = await fetch(supabaseUrl, {
                  method: 'POST',
@@ -316,10 +333,11 @@ export default async function handler(req, res) {
                      valor_total: valor,
                      link_asaas: linkFatura,
                      data_vencimento: vencimento,
-                     recibo_base64: reciboBase64
+                     recibo_base64: reciboBase64 || ''
                  })
              });
-             if (!fila.ok) return res.status(200).json({urlFatura:linkFatura,faturaId:paymentResult.id,aviso:"Fatura criada; falha ao agendar e-mail."});
+             if (!fila.ok) throw Error("Falha no agendamento.");
+             } catch { return res.status(200).json({urlFatura:linkFatura,faturaId:paymentResult.id,aviso:"Fatura criada; falha ao agendar e-mail. O link oficial continua válido."}); }
         }
 
         return res.status(200).json({ urlFatura: linkFatura, faturaId: paymentResult.id });
@@ -362,7 +380,7 @@ async function conferirPagamento({res,c,estado,mes,id,externalReference,tabela,h
         (faturaId?fatura.id!==faturaId:fatura.invoiceUrl!==link)) {
         return res.status(409).json({error:'A fatura do Asaas não corresponde à cobrança ativa desta competência.'});
     }
-    if (fatura.status!=='RECEIVED' || fatura.refunds?.length) {
+    if (fatura.status!=='RECEIVED' || fatura.billingType==='RECEIVED_IN_CASH' || fatura.refunds?.length) {
         return res.status(200).json({recebida:false,mensagem:'Status no Asaas: '+(fatura.status||'indisponível')+'. A baixa exige pagamento recebido, sem estorno.'});
     }
 
@@ -383,4 +401,63 @@ async function conferirPagamento({res,c,estado,mes,id,externalReference,tabela,h
         return res.status(409).json({error:'O painel não confirmou a atualização. Atualize a página e confira novamente.'});
     }
     return res.status(200).json({recebida:true,mensagem:'Pagamento recebido no Asaas e registrado no painel.'});
+}
+
+
+// Conciliação de leitura: nunca efetua POST bancário. Reserva sem correspondência não é liberada.
+async function conciliarCobrancas(){
+    const sk=process.env.SUPABASE_SERVICE_KEY,ak=process.env.ASAAS_API_KEY;
+    if(!sk||!ak)throw Error('Configuração incompleta');
+    const db='https://uztsmkhlvoemjbbyebcr.supabase.co/rest/v1',api='https://api.asaas.com/v3';
+    const h={apikey:sk,Authorization:'Bearer '+sk,'Content-Type':'application/json',Prefer:'return=representation'};
+    const call=async(path,method='GET',body)=>{const r=await fetch(db+path,{method,headers:h,body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(6000)});
+        if(!r.ok)throw Error('Banco HTTP '+r.status);return r.json()};
+    const jobs=await call('/rpc/mic_cobrancas_para_conciliar','POST',{});
+    if(!Array.isArray(jobs))throw Error('Fila inválida');
+    const resultado={consultadas:jobs.length,recebidas:0,recuperadas:0,pendentes:0,alertas:0};
+    await Promise.all(jobs.map(async job=>{
+        let situacao='pendente';
+        try{
+            const [c]=await call('/locacoes?id=eq.'+encodeURIComponent(job.contrato)+'&select=id,status_cobranca');
+            const mes=job.mes, ref=job.contrato+'||'+mes, s=JSON.parse(c?.status_cobranca||'{}'), reserva=s[mes+'_emissao'];
+            const id=s[mes+'_fatura_id'],link=s[mes+'_url'];
+            if(s[mes+'_revisao']||s[mes]==='transportada'||s[mes]==='recebida'){situacao='ignorada';return}
+            if(!reserva&&s[mes]!=='aguardando_asaas'){situacao='ignorada';return}
+            if(!reserva&&!id&&!link){situacao='sem_vinculo';return}
+            const url=api+'/payments'+(id?'/'+encodeURIComponent(id):'?externalReference='+encodeURIComponent(ref));
+            const r=await fetch(url,{headers:{access_token:ak},signal:AbortSignal.timeout(8000)});
+            if(!r.ok)throw Error('Asaas HTTP '+r.status);
+            const d=await r.json(), list=id?[d]:Array.isArray(d.data)?d.data.filter(x=>!x.deleted&&x.status!=='REFUNDED'):[];
+            if(d.hasMore||list.length>1){situacao='multipla';return}
+            if(!list.length){situacao=reserva?'emissao_sem_resposta':'sem_fatura';return}
+            const p=list[0];
+            if(!p?.id||p.deleted||p.refunds?.length||p.externalReference!==ref||!p.invoiceUrl||!Number.isFinite(p.value)||p.value<=0||
+                (id&&p.id!==id)||(link&&p.invoiceUrl!==link)){situacao='divergente';return}
+            if(reserva){
+                if(!reserva.cliente||p.customer!==reserva.cliente||p.dueDate!==reserva.vencimento||
+                    Math.round(p.value*100)!==Math.round(reserva.valor*100)){situacao='emissao_divergente';return}
+                if(!['PENDING','OVERDUE','CONFIRMED','RECEIVED'].includes(p.status)){situacao='emissao_status';return}
+                s[mes+'_fatura_id']=p.id;s[mes+'_url']=p.invoiceUrl;
+                if(reserva.resumo)s[mes+'_recibo']={...reserva.resumo,id:p.id,link:p.invoiceUrl};
+                delete s[mes+'_emissao'];s[mes]='aguardando_asaas';
+            }
+            const rec=s[mes+'_recibo'];
+            if(rec?.id===p.id&&Math.round(Number(rec.valor)*100)!==Math.round((p.originalValue??p.value)*100)){situacao='valor_divergente';return}
+            if(p.status==='RECEIVED'&&p.billingType!=='RECEIVED_IN_CASH'){
+                s[mes]='recebida';s[mes+'_fatura_id']=p.id;situacao='recebida';
+            }else if(reserva)situacao='recuperada';
+            else return;
+            const query=new URLSearchParams({id:'eq.'+job.contrato,status_cobranca:c.status_cobranca==null?'is.null':'eq.'+c.status_cobranca,select:'id'});
+            const gravado=await call('/locacoes?'+query,'PATCH',{status_cobranca:JSON.stringify(s)});
+            if(gravado.length!==1)situacao='conflito';
+        }catch(e){situacao='erro_temporario';}
+        finally{
+            if(situacao==='recebida')resultado.recebidas++;
+            else if(situacao==='recuperada')resultado.recuperadas++;
+            else if(situacao==='pendente'||situacao==='ignorada')resultado.pendentes++;
+            else resultado.alertas++;
+            await call('/rpc/mic_registrar_conciliacao','POST',{p_contrato:job.contrato,p_mes:job.mes,p_resultado:situacao});
+        }
+    }));
+    return resultado;
 }
