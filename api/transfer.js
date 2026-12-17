@@ -1,3 +1,18 @@
+function reembolsoCondValido(c,mes,l,b) {
+    const v=l.cond_prop;
+    let p=0;
+    if(v!=='Não'){
+        if(typeof v!=='string'||!/^\d{1,12}(?:,\d{2})$|^\d{1,3}(?:\.\d{3})+,\d{2}$/.test(v))return false;
+        p=Math.round(Number(v.replace(/\./g,'').replace(',','.'))*100);
+    }
+    if(!Number.isSafeInteger(p)||p<0||(b.reembolso_prop??0)!==p)return false;
+    if(p===0)return true;
+    const d=String(c.data_inicio||''),[a,n,dia]=d.split('-').map(Number);
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(d)||dia<=1)return false;
+    const seguinte=n===12?(a+1)+'-01':a+'-'+String(n+1).padStart(2,'0');
+    return mes===seguinte;
+}
+
 const PIX_MIC = "chalfouncorretor@gmail.com";
 function registrosReajuste(c) {
     return String(c.historico_reajuste || '').split('\n').filter(linha => linha.startsWith('IGPM_V1 '))
@@ -83,7 +98,7 @@ async function processarContrato(job,res) {
 
         const revisado = Boolean(lMes.transporte_recebido || lMes.reemissao);
         if (boleto && (lMes.transporte_recebido || !Number.isSafeInteger(boleto.total) || boleto.total<=0 || !Number.isSafeInteger(boleto.extra) || boleto.extra<0 || boleto.extra>boleto.total ||
-            Math.round((vCondProp+vCondMes)*100)!==boleto.total-boleto.extra || valProprietario<0))
+            Math.round(vCondMes*100)!==boleto.total-boleto.extra || !reembolsoCondValido(c,mesRef,lMes,boleto) || valProprietario<0))
             return res.status(409).json({error:'Confira a composição do boleto e o saldo do proprietário.'});
         if (revisado) {
             const cent = valor => Math.round(pM(valor) * 100);
