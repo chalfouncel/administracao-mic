@@ -12,7 +12,8 @@ async function chamar(url,headers,body,method=body?'POST':'GET'){
  if(!r.ok) {
    if(url.startsWith(api)){
      const info=await r.json().catch(()=>({}));
-     throw Error(info.errors?.[0]?.description||'Asaas indisponível ou sem permissão de Pague Contas.');
+     const erro=Error(info.errors?.[0]?.description||'Asaas indisponível ou sem permissão de Pague Contas.');
+     erro.transitorio=r.status===429||r.status>=500;throw erro;
    }
    throw Error('Operação não autorizada ou registro já reservado. Atualize o painel e confira.');
  }
@@ -93,7 +94,7 @@ async function enviarAutorizado(r){
    saldo=cents((await banco('/finance/balance')).balance);
    const reserva=await tabela('/rpc/mic_saldo_cond',{});
    if(!Number.isSafeInteger(saldo)||saldo<Number(reserva))return mudar(r,{estado:'autorizado'});
- }catch{return mudar(r,{estado:'revisar_autorizacao'});}
+ }catch(e){return mudar(r,{estado:e.transitorio||e.name==='TimeoutError'||e.name==='AbortError'||e instanceof TypeError?'autorizado':'revisar_autorizacao'});}
  try{
    validar(await tabela('/rpc/mic_enviar_boleto_autorizado',{ref:r.referencia,hash_linha:hash(a.linha),saldo})===true,'Reserva indisponível.');
  }catch{return;}
