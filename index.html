@@ -388,7 +388,7 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
 <div id="relatorio-modal">
   <div class="auth-card" style="border-top: 4px solid #0284c7;">
     <h3 style="color:var(--primary); margin-bottom:10px;">📊 Mês Fechado!</h3>
-    <p style="font-size:0.85rem; color:#64748b; margin-bottom:20px;" id="relatorio-modal-msg">O seu Relatório Gerencial foi gerado com sucesso. O ciclo do mês foi encerrado e o sistema já avançou para a próxima competência.</p>
+    <p style="font-size:0.85rem; color:#64748b; margin-bottom:20px;" id="relatorio-modal-msg">O relatório da competência selecionada foi gerado. A competência operacional é mantida separadamente.</p>
     <div style="display:flex; flex-direction:column; gap:10px;">
         <button class="btn btn-gold" id="btn-baixar-pdf">⬇️ Baixar PDF</button>
         <button class="btn btn-whatsapp" id="btn-share-pdf">📲 Compartilhar no WhatsApp</button>
@@ -416,10 +416,11 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
   <div style="display:flex; justify-content:flex-end; margin-bottom: 12px;">
      <div style="display:flex; align-items:center; gap: 8px;">
         <span style="font-size:0.85rem; font-weight:bold; color:var(--primary);">Mês e Ano de Referência:</span>
-        <input type="month" id="filtro-mes" onchange="atualizarInterfaceGeral()" style="width:220px; padding: 6px 12px; font-weight:bold; color: var(--primary);">
+        <input type="month" id="filtro-mes" onchange="selecionarCompetencia()" style="width:220px; padding: 6px 12px; font-weight:bold; color: var(--primary);">
      </div>
   </div>
 
+  <div id="mic-competencia-encerrada" hidden style="text-align:right;margin-bottom:12px;font-size:0.85rem;"></div>
   <div class="tabs">
     <button class="tab-btn active" onclick="setTab('resumo', this)">📄 Resumo do Contrato</button>
     <button class="tab-btn" onclick="setTab('imoveis', this)">🏘️ Imóveis Administrados</button>
@@ -1077,14 +1078,8 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
       });
     }
     
-    const hoje = new Date(); 
-    let anoRef = hoje.getFullYear();
-    let mesRef = hoje.getMonth() + 1;
-    if (hoje.getDate() > 25) {
-        mesRef++;
-        if (mesRef > 12) { mesRef = 1; anoRef++; }
-    }
-    document.getElementById('filtro-mes').value = `${anoRef}-${mesRef.toString().padStart(2, '0')}`;
+    mesOperacional=diaCond().slice(0,7);
+    document.getElementById('filtro-mes').value=mesOperacional;
     
     checkSession();
   });
@@ -1093,7 +1088,7 @@ const condHtml=x=>String(x??'').replace(/[&<>"']/g,k=>({'&':'&amp;','<':'&lt;','
 const mesCond=()=>document.getElementById('filtro-mes').value;
 const diaCond=()=>new Intl.DateTimeFormat('sv-SE',{timeZone:'America/Sao_Paulo'}).format(new Date());
 const dinheiroCond=n=>fmtMoeda(n/100);
-let reservasCond=new Map(), versaoCond=0;
+let reservasCond=new Map(), versaoCond=0, mesReservasConfirmado=null;
 const registroCond=(c,m)=>registroDoMes(c,m).boleto_cond;
 const chaveCond=(c,m)=>String(c.id)+'|'+m;
 function estadoCond(c,m){
@@ -1117,8 +1112,10 @@ async function buscarCond(){
  const rows=await res.json();
  if(v!==versaoCond||mesCond()!==m)return;
  reservasCond=new Map(rows.map(r=>[r.contrato+'|'+m,r]));
+ mesReservasConfirmado=m;
  document.getElementById('cond-metrica').textContent='Condomínios reservados nesta competência • '+dinheiroCond(rows.reduce((s,r)=>s+(r.estado==='pago'?0:Number(r.total)),0));
- }catch(e){if(v!==versaoCond)return;reservasCond.clear();document.getElementById('cond-metrica').textContent='Reservas indisponíveis. Atualize antes de prosseguir.';}
+ }catch(e){if(v!==versaoCond)return;reservasCond.clear();mesReservasConfirmado=null;document.getElementById('cond-metrica').textContent='Reservas indisponíveis. Atualize antes de prosseguir.';}
+ if(mesReservasConfirmado===m&&considerarViradaCompetencia())return;
  if(document.getElementById('tab-boletos').classList.contains('active'))listarCond();
  if(document.getElementById('tab-resumo_gerencial').classList.contains('active')) renderizarGerencial();
  if(document.getElementById('tab-repasse').classList.contains('active')) gerarTextosRepasse();
@@ -1208,6 +1205,7 @@ async function abrirPrestacaoBoleto(id,mes){
    const texto=[saudacaoWhatsApp()+' '+(c.proprietario||''),'*Prestação de contas • '+formatarMesAno(mes)+'*',c.endereco,
      'Aluguel da competência '+fmtMoeda(f(v.alugProp)+f(v.alugMes)),
      ...[['IPTU',v.iptu],['Bombeiro',v.bombeiro],['Seguro',v.seguro],['Outras taxas',v.outras_taxas],['Desconto',v.desconto]].filter(([,x])=>f(x)>0).map(([label,x])=>label+' '+fmtMoeda(f(x))),
+     ...(Number(b.reembolso_prop)>0?['Reembolso de condomínio proporcional ao proprietário '+dinheiroCond(b.reembolso_prop)]:[]),
      'Condomínio pago '+dinheiroCond(Number(docs.total)),
      'Cota extra do proprietário '+dinheiroCond(b.extra),
      'Taxa de administração '+fmtMoeda(f(valorNaCompetencia(c,mes,'taxa_adm_fixa'))),
@@ -1219,25 +1217,29 @@ async function abrirPrestacaoBoleto(id,mes){
 }
 function editarCond(i){
  const c=contratosDB[i],m=mesCond(),b=registroCond(c,m),s=JSON.parse(c.status_cobranca||'{}'),v=getVariaveisMes(c,m);
- if(s[m+'_fatura_id']||s[m+'_emissao']||['recebida','aguardando_asaas','transportada'].includes(s[m]))return alert('Cobrança já emitida. Os dados deste mês estão bloqueados.');
- if(registroDoMes(c,m).transporte_recebido || parseMoedaToFloat(v.condProp)>0)return alert('Confira o saldo transportado ou o valor proporcional antes de configurar o boleto integral.');
+ if(cobrancaBloqueadaMic(c,m))return alert('Cobrança já emitida ou em revisão. Os dados deste mês estão bloqueados.');
+ if(registroDoMes(c,m).transporte_recebido)return alert('Confira o saldo transportado antes de configurar o boleto integral.');
+ const reembolso=Math.round(parseMoedaToFloat(v.condProp)*100);
+ if(reembolso>0&&!primeiraCompetenciaProporcional(c,m))return alert('Condomínio proporcional fora da primeira competência. Confira antes de lançar o boleto.');
  const d=painelCond(c,m,`<label>Total do boleto (R$)<input id="cond-bruto" inputmode="numeric" value="${b?formatadorStr(b.total/100):''}"></label>
  <label>Cota extra do proprietário (R$)<input id="cond-extra" inputmode="numeric" value="${b?formatadorStr(b.extra/100):'0,00'}"></label>
  <label>Vencimento do condomínio<input id="cond-data" type="date" value="${b?condHtml(b.vencimento):''}"></label>
  <label>PDF do boleto<input id="cond-pdf" type="file" accept="application/pdf"></label>
  <label>Linha digitável<input id="cond-linha" inputmode="numeric" value="${b?.linha?condHtml(b.linha):''}"></label>
  <p id="cond-net"></p><p>Não repita a cota em Desconto. O condomínio do mês será substituído pelo valor do inquilino.</p>
+ ${reembolso>0?`<label style="display:block;background:#fff7dd;padding:10px;border-radius:6px;"><input type="checkbox" id="cond-reembolso" ${b?.reembolso_prop===reembolso?'checked':''}> Confirmo que o proprietário já pagou o condomínio do período anterior. Reembolsar ${dinheiroCond(reembolso)} ao proprietário, separado deste boleto.</label>`:''}
  <button class="btn btn-gold" id="cond-save">Salvar nesta competência</button>`);
  const [bruto,extra,venc,pdf,linha]=d.querySelectorAll('input'),botao=d.querySelector('#cond-save');
  pdf.onchange=async()=>{linha.value='';try{linha.value=await lerPdfCond(pdf.files[0]);d.querySelector('#cond-aviso').textContent='Confira a linha extraída.'}catch(e){d.querySelector('#cond-aviso').textContent=e.message}};
  function valores(){
  const t=Math.round(parseMoedaToFloat(bruto.value)*100),e=Math.round(parseMoedaToFloat(extra.value)*100);
- d.querySelector('#cond-net').textContent='Condomínio do inquilino • '+dinheiroCond(t-e);
- return {total:t,extra:e,vencimento:venc.value,linha:linha.value.replace(/\D/g,'')};
+ d.querySelector('#cond-net').textContent='Condomínio deste boleto: '+dinheiroCond(t-e)+(reembolso>0?' + reembolso proporcional '+dinheiroCond(reembolso):'');
+ return {total:t,extra:e,vencimento:venc.value,linha:linha.value.replace(/\D/g,''),...(reembolso>0?{reembolso_prop:reembolso}:{})};
  }
  for(const campo of [bruto,extra])campo.oninput=()=>{formatarMoedaInput(campo);valores()};valores();
  botao.onclick=async()=>{
  const obj=valores();
+ if(reembolso>0&&!d.querySelector('#cond-reembolso')?.checked)return alert('Confirme o pagamento anterior pelo proprietário. Sem essa confirmação, o boleto não será vinculado.');
  if(!/^\d{47}$/.test(obj.linha)||Number(obj.linha.slice(-10))!==obj.total)return alert('Informe a linha digitável do boleto com o valor total informado.');
  if(!obj.vencimento||obj.total<=0||obj.extra<0||obj.extra>obj.total||mesCond()!==m||!c.id)return alert('Confira competência, valores e vencimento.');
  if(parseMoedaToFloat(v.desconto)>0&&!confirm('Já existe um desconto neste mês. Confirma que ele é independente da cota extra?'))return;
@@ -1247,9 +1249,9 @@ function editarCond(i){
  if(!confirm('Vincular o boleto de '+dinheiroCond(obj.total)+' a este imóvel?\nBeneficiário: '+dados.nome+' • '+dados.doc+'\nVencimento: '+obj.vencimento))return;
  if(mesCond()!==m||!d.open)return;
  const all=JSON.parse(c.lancamentos_mensais||'{}'),l=all[m]||={};
- Object.assign(l,{cond_mes:((obj.total-obj.extra)/100).toFixed(2).replace('.',','),cond_prop:'Não',boleto_cond:obj});
+ Object.assign(l,{cond_mes:((obj.total-obj.extra)/100).toFixed(2).replace('.',','),cond_prop:reembolso>0?formatadorStr(reembolso/100):'Não',cond_prop_manual:true,boleto_cond:obj});
  const novo=JSON.stringify(all);
- const filtro=new URLSearchParams({id:'eq.'+c.id,lancamentos_mensais:c.lancamentos_mensais==null?'is.null':'eq.'+c.lancamentos_mensais,select:'id'});
+ const filtro=new URLSearchParams({id:'eq.'+c.id,lancamentos_mensais:c.lancamentos_mensais==null?'is.null':'eq.'+c.lancamentos_mensais,status_cobranca:c.status_cobranca==null?'is.null':'eq.'+c.status_cobranca,select:'id'});
  const res=await supabaseFetchWithRefresh('/rest/v1/locacoes?'+filtro,{method:'PATCH',headers:{'Content-Type':'application/json',Prefer:'return=representation'},body:JSON.stringify({lancamentos_mensais:novo})});
  if(!res.ok||(await res.json()).length!==1)throw Error('Não foi possível salvar. Atualize a página e confira a cobrança.');
  c.lancamentos_mensais=novo;d.close();atualizarInterfaceGeral();
@@ -2125,7 +2127,7 @@ function valorNaCompetencia(c, mes, campo) {
     try {
       const colunas = 'id,created_at,user_email,proprietario,telefone_proprietario,pix_proprietario,titular_pix,inquilino,cpf_inquilino,email_inquilino,telefone_inquilino,endereco,data_inicio,data_fim,aluguel_base,condominio_base,taxa_adm_fixa,taxa_adm_pct,regra_condominio,cond_boleto,pix_condominio,regra_seguro,ativo,reajuste_aplicado,historico_reajuste,lancamentos_mensais,status_cobranca,status_repasse,transf_contas_consumo';
       const resp = await supabaseFetchWithRefresh(`/rest/v1/locacoes?select=${colunas}&order=created_at.desc`, { method: 'GET' });
-      if (resp.ok) { contratosDB = await resp.json(); atualizarInterfaceGeral(); } else throw new Error("Erro na API.");
+      if (resp.ok) { contratosDB = await resp.json(); carteiraFinanceiraCarregada=true; if(!considerarViradaCompetencia())atualizarInterfaceGeral(); } else throw new Error("Erro na API.");
     } catch(e) { if (tbody) tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; color: red;">Falha de conexão: ${e.message}</td></tr>`; } 
     finally { isLoadingImoveis = false; }
   }
@@ -2307,12 +2309,37 @@ function valorNaCompetencia(c, mes, campo) {
     }
   }
 
+  function proximoMesMic(m){
+      const [a,b]=m.split('-').map(Number);return b===12?(a+1)+'-01':a+'-'+String(b+1).padStart(2,'0');
+  }
+  function primeiraCompetenciaProporcional(c,m){
+      const d=String(c.data_inicio||'');return /^\d{4}-\d{2}-\d{2}$/.test(d)&&Number(d.slice(8))>1&&proximoMesMic(d.slice(0,7))===m;
+  }
+  function cobrancaBloqueadaMic(c,m){
+      const s=JSON.parse(c.status_cobranca||'{}');
+      return Boolean(s[m+'_fatura_id']||s[m+'_url']||s[m+'_emissao']||s[m+'_revisao']||['aguardando_asaas','recebida','transportada'].includes(s[m]));
+  }
+  function sugestaoCondProp(c,m,l){
+      if(!primeiraCompetenciaProporcional(c,m)||l.cond_prop_manual===true||l.boleto_cond||l.transporte_recebido||l.reemissao||cobrancaBloqueadaMic(c,m)||parseMoedaToFloat(l.cond_prop)!==0)return null;
+      const [a,b,d]=c.data_inicio.split('-').map(Number),dias=new Date(a,b,0).getDate();
+      const base=parseMoedaToFloat(c.condominio_base),cent=Math.round(base*100*(dias-d+1)/dias);
+      return cent>0?formatadorStr(cent/100):null;
+  }
+  async function salvarCondPropMic(c,m,valor){
+      if(!c.id||cobrancaBloqueadaMic(c,m)||registroCond(c,m))throw Error('A cobrança ou o boleto já está vinculado. Confira antes de alterar.');
+      const atual=c.lancamentos_mensais,all=JSON.parse(atual||'{}'),l=all[m]||={};
+      Object.assign(l,{cond_prop:valor,cond_prop_manual:true});
+      const novo=JSON.stringify(all),filtro=new URLSearchParams({id:'eq.'+c.id,lancamentos_mensais:atual==null?'is.null':'eq.'+atual,status_cobranca:c.status_cobranca==null?'is.null':'eq.'+c.status_cobranca,select:'id'});
+      const resp=await supabaseFetchWithRefresh('/rest/v1/locacoes?'+filtro,{method:'PATCH',headers:{'Content-Type':'application/json',Prefer:'return=representation'},body:JSON.stringify({lancamentos_mensais:novo})});
+      if(!resp.ok||(await resp.json()).length!==1)throw Error('Não foi possível confirmar o proporcional. Atualize antes de emitir.');
+      c.lancamentos_mensais=novo;
+  }
   function getVariaveisMes(c, mesRef) {
       let lancamentos = {}; try { lancamentos = JSON.parse(c.lancamentos_mensais || '{}'); } catch(e){}
       let lMes = lancamentos[mesRef] || {};
       
       let alugProp = lMes.aluguel_prop !== undefined ? lMes.aluguel_prop : 'Não';
-      let condProp = lMes.cond_prop !== undefined ? lMes.cond_prop : 'Não';
+      let condProp = sugestaoCondProp(c,mesRef,lMes) ?? (lMes.cond_prop !== undefined ? lMes.cond_prop : 'Não');
       
       let mesInicioContrato = c.data_inicio ? c.data_inicio.slice(0, 7) : '';
       let isMesDeEntrada = (mesInicioContrato && mesRef <= mesInicioContrato);
@@ -2333,6 +2360,9 @@ function valorNaCompetencia(c, mes, campo) {
 
   async function updateLancamentoMensal(index, field, value) {
       const mesRef = document.getElementById('filtro-mes').value; const c = contratosDB[index];
+      if(field==='cond_prop'){
+          try{await salvarCondPropMic(c,mesRef,value);}catch(e){alert(e.message);}finally{atualizarInterfaceGeral();}return;
+      }
       const vAtuais = getVariaveisMes(c, mesRef);
       let lancamentos = {}; try { lancamentos = JSON.parse(c.lancamentos_mensais || '{}'); } catch(e){}
       
@@ -2344,7 +2374,7 @@ function valorNaCompetencia(c, mes, campo) {
 
       if (!lancamentos[mesRef]) lancamentos[mesRef] = {};
       if (lancamentos[mesRef].aluguel_prop === undefined) lancamentos[mesRef].aluguel_prop = vAtuais.alugProp;
-      if (lancamentos[mesRef].cond_prop === undefined) lancamentos[mesRef].cond_prop = vAtuais.condProp;
+      if (lancamentos[mesRef].cond_prop === undefined) lancamentos[mesRef].cond_prop = sugestaoCondProp(c,mesRef,lancamentos[mesRef])?'Não':vAtuais.condProp;
       if (lancamentos[mesRef].aluguel_mes === undefined) lancamentos[mesRef].aluguel_mes = vAtuais.alugMes;
       if (lancamentos[mesRef].cond_mes === undefined) lancamentos[mesRef].cond_mes = vAtuais.condMes;
 
@@ -2535,6 +2565,12 @@ function valorNaCompetencia(c, mes, campo) {
       const vMes = getVariaveisMes(c, mesRef);
       if(c.cond_boleto&&!registroCond(c,mesRef))return alert('Lance o boleto em Taxas Condominiais antes de emitir.');
       if(registroCond(c,mesRef) && !registroCond(c,mesRef).linha)return alert('Complete a linha digitável em Taxas Condominiais antes de emitir.');
+      const sugerido=sugestaoCondProp(c,mesRef,registroDoMes(c,mesRef));
+      if(sugerido){
+          if(!confirm('Incluir condomínio proporcional de R$ '+sugerido+' nesta primeira cobrança?'))return;
+          try{await salvarCondPropMic(c,mesRef,sugerido);}catch(e){return alert(e.message);}
+          if(mesCond()!==mesRef)return alert('Competência alterada. Confira antes de emitir.');
+      }
       if(registroCond(c,mesRef) && (Math.round(valorTotalBase*100)<registroCond(c,mesRef).total+Math.round(parseMoedaToFloat(valorNaCompetencia(c,mesRef,'taxa_adm_fixa'))*100)+ (c.regra_seguro==='N'?Math.round(parseMoedaToFloat(vMes.seguro)*100):0)))return alert('Cobrança insuficiente para condomínio e administração.');
       const dataVenc = vMes.vencimentoCustom || getQuintoDiaUtil(mesRef).iso;
 
@@ -3367,7 +3403,7 @@ function valorNaCompetencia(c, mes, campo) {
           '• ' + txtChaveWpp
       ].join('\n');
       const notasRepasse = [];
-      if (boletoMes) notasRepasse.push('• Condomínio por boleto: '+dinheiroCond(boletoMes.total)+' • Cota extra descontada: '+dinheiroCond(boletoMes.extra));
+      if (boletoMes) {notasRepasse.push('• Condomínio por boleto: '+dinheiroCond(boletoMes.total)+' • Cota extra descontada: '+dinheiroCond(boletoMes.extra));if(boletoMes.reembolso_prop>0)notasRepasse.push('• Reembolso de condomínio proporcional: '+dinheiroCond(boletoMes.reembolso_prop));}
       else if (!repassaCond && valCondominioPix > 0) notasRepasse.push('• Condomínio: ' + fmtMoeda(valCondominioPix) + ' destinado diretamente ao síndico (PIX: ' + (c.pix_condominio || 'Não informado') + ').');
       if (!repassaSeguro && seg > 0) notasRepasse.push('• Seguro: ' + fmtMoeda(seg) + ' reservado para pagamento pela corretora.');
       if (notasRepasse.length) texto += '\n\n*OBSERVAÇÕES*\n' + notasRepasse.join('\n');
@@ -3400,7 +3436,7 @@ function valorNaCompetencia(c, mes, campo) {
       if(podeRetomar)acaoHtml+='<button class="btn btn-gold" onclick="realizarTransferencias(\''+idReg+'\')">Autorizar só o boleto</button>';
       let breakdownProp = boletoMes && boletoMes.extra ? '↳ (−) Cota extra: '+dinheiroCond(boletoMes.extra)+'<br>' : '';
       if (pAlug > 0) breakdownProp += `&nbsp;&nbsp;&nbsp;↳ Alug. Prop.: ${fmtMoeda(pAlug)}<br>`;
-      if (pCond > 0 && repassaCond) breakdownProp += `&nbsp;&nbsp;&nbsp;↳ Cond. Prop.: ${fmtMoeda(pCond)}<br>`;
+      if (pCond > 0 && (repassaCond||boletoMes?.reembolso_prop===Math.round(pCond*100))) breakdownProp += `&nbsp;&nbsp;&nbsp;↳ Cond. Prop.${boletoMes?' (reembolso)':''}: ${fmtMoeda(pCond)}<br>`;
       if (mAlug > 0) breakdownProp += `&nbsp;&nbsp;&nbsp;↳ Aluguel: ${fmtMoeda(mAlug)}<br>`;
       if (mCond > 0 && repassaCond) breakdownProp += `&nbsp;&nbsp;&nbsp;↳ Condomínio: ${fmtMoeda(mCond)}<br>`;
       if (iptu > 0) breakdownProp += `&nbsp;&nbsp;&nbsp;↳ IPTU: ${fmtMoeda(iptu)}<br>`;
@@ -3557,11 +3593,54 @@ function valorNaCompetencia(c, mes, campo) {
       return '<small style="display:block;margin-top:5px;color:#475569;font-weight:normal">'+texto+'</small>';
   }
 
+  let mesOperacional='',carteiraFinanceiraCarregada=false,ultimoMesEncerrado='',viradaEmAndamento=false;
+  function contratosDaCompetencia(contratos,mes){
+      return contratos.filter(c=>{
+          const s=JSON.parse(c.status_cobranca||'{}'),r=JSON.parse(c.status_repasse||'{}'),l=registroDoMes(c,mes);
+          const temMovimento=Boolean(s[mes]&&s[mes]!=='pendente'||s[mes+'_fatura_id']||s[mes+'_url']||s[mes+'_emissao']||s[mes+'_revisao']||r[mes]&&r[mes]!=='pendente'||l.boleto_cond);
+          if(temMovimento)return true;
+          if(c.ativo!=='SIM')return false;
+          const inicio=String(c.data_inicio||'').slice(0,7),fim=String(c.data_fim||'').slice(0,7);
+          if(fim&&mes>proximoMesMic(fim))return false;
+          if(inicio&&mes<=inicio)return mes===inicio&&['aluguel_prop','cond_prop','aluguel_mes','cond_mes','iptu','bombeiro','seguro','outras_taxas'].some(k=>parseMoedaToFloat(l[k])>0);
+          return true;
+      });
+  }
+  function repasseEncerradoMic(c,m){
+      const s=JSON.parse(c.status_cobranca||'{}'),r=JSON.parse(c.status_repasse||'{}'),b=registroCond(c,m);
+      if(s[m+'_emissao']||s[m+'_revisao'])return false;
+      if(s[m]==='transportada')return !b;
+      return s[m]==='recebida'&&r[m]==='recebida'&&(!b||(mesReservasConfirmado===m&&reservasCond.get(chaveCond(c,m))?.estado==='pago'));
+  }
+  function selecionarCompetencia(){
+      mesReservasConfirmado=null;atualizarInterfaceGeral();
+      if(carteiraFinanceiraCarregada&&mesCond()>=mesOperacional)void carregarImoveis(false);
+  }
+  function considerarViradaCompetencia(){
+      const m=mesCond();
+      if(!carteiraFinanceiraCarregada||!mesOperacional||!m||m<mesOperacional||viradaEmAndamento||document.getElementById('cond-modal')?.open)return false;
+      const carteira=contratosDaCompetencia(contratosDB,m);
+      if(!carteira.length)return false;
+      if(carteira.some(c=>registroCond(c,m))&&mesReservasConfirmado!==m){
+          // Consulta real necessária, inclusive quando a primeira tela não é financeira.
+          if(carteira.every(c=>{const s=JSON.parse(c.status_cobranca||'{}'),r=JSON.parse(c.status_repasse||'{}');return !s[m+'_revisao']&&!s[m+'_emissao']&&(s[m]==='transportada'||s[m]==='recebida'&&r[m]==='recebida');})&&!document.querySelector('#tab-boletos.active,#tab-repasse.active,#tab-resumo_gerencial.active'))void buscarCond();
+          return false;
+      }
+      if(!carteira.every(c=>repasseEncerradoMic(c,m)))return false;
+      viradaEmAndamento=true;
+      try{
+          ultimoMesEncerrado=m;mesOperacional=proximoMesMic(m);mesReservasConfirmado=null;
+          const aviso=document.getElementById('mic-competencia-encerrada');
+          if(aviso){aviso.hidden=false;aviso.replaceChildren(document.createTextNode('Competência de '+formatarMesAno(m)+' encerrada. '));const btn=document.createElement('button');btn.className='btn btn-gold';btn.textContent='Ver relatório';btn.onclick=()=>{document.getElementById('filtro-mes').value=m;selecionarCompetencia();setTab('resumo_gerencial',Array.from(document.querySelectorAll('.tab-btn')).find(el=>el.getAttribute('onclick')?.includes("'resumo_gerencial'")));};aviso.appendChild(btn);}
+          document.getElementById('filtro-mes').value=mesOperacional;
+          atualizarInterfaceGeral();return true;
+      }finally{viradaEmAndamento=false;}
+  }
   function renderizarGerencial() {
       const mesRef = document.getElementById('filtro-mes').value;
       document.getElementById('gerencial-competencia-label').innerText = `Competência: ${formatarMesAno(mesRef)}`;
 
-      const ativos = contratosDB.filter(c => c.ativo === 'SIM');
+      const ativos = contratosDaCompetencia(contratosDB,mesRef);
       let totalArrecadado = 0, totalMIC = 0, totalProp = 0, totalCond = 0;
       let todosRepassesOk = ativos.length > 0;
 
@@ -3625,7 +3704,7 @@ function valorNaCompetencia(c, mes, campo) {
           let repStatus = sR[mesRef] || 'pendente';
           let erroMsg = sR[`${mesRef}_erro`] || '';
 
-          if (cobStatus !== 'transportada' && (repStatus !== 'recebida'||(boletoMes&&reservasCond.get(chaveCond(c,mesRef))?.estado!=='pago'))) todosRepassesOk = false;
+          if (!repasseEncerradoMic(c,mesRef)) todosRepassesOk = false;
 
           let badgeCob = `<span style="background:#fef9c3; color:#a16207; padding:4px 8px; border-radius:4px; font-size:0.75rem; font-weight:bold;">⏳ Pendente</span>`;
           if (cobStatus === 'aguardando_asaas') badgeCob = `<span style="background:#fef08a; color:#a16207; padding:4px 8px; border-radius:4px; font-size:0.75rem; font-weight:bold;">⏳ Link Gerado (Asaas)</span>`;
@@ -3704,7 +3783,7 @@ let badgeRep = `
       if (todosRepassesOk && ativos.length > 0) {
           btnRelatorio.style.background = '#22c55e';
           btnRelatorio.style.color = '#ffffff';
-          btnRelatorio.innerText = '✅ Fechar Mês e Gerar Relatório PDF';
+          btnRelatorio.innerText = '✅ Gerar Relatório PDF da competência';
           btnRelatorio.disabled = false;
       } else {
           btnRelatorio.style.background = '#fef08a';
@@ -3733,21 +3812,13 @@ let badgeRep = `
   let lastGeneratedPdfBlob = null;
   let lastGeneratedPdfText = "";
 
-  function avancarMesAutomaticamente() {
-      const inputMes = document.getElementById('filtro-mes');
-      const mesAtual = inputMes.value;
-      const [ano, mes] = mesAtual.split('-');
-      let data = new Date(parseInt(ano), parseInt(mes) - 1, 1);
-      data.setMonth(data.getMonth() + 1);
-      inputMes.value = `${data.getFullYear()}-${String(data.getMonth() + 1).padStart(2, '0')}`;
-      atualizarInterfaceGeral();
-  }
-
   function gerarRelatorioPDF() {
       const { jsPDF } = window.jspdf;
       const doc = new jsPDF();
       const mesRef = document.getElementById('filtro-mes').value;
       const mesFormatado = formatarMesAno(mesRef);
+      const carteira=contratosDaCompetencia(contratosDB,mesRef);
+      if(!carteira.length||!carteira.every(c=>repasseEncerradoMic(c,mesRef)))return alert('A competência ainda possui pendências financeiras.');
 
       doc.setFillColor(26, 28, 32); doc.rect(0, 0, 210, 35, 'F');
       doc.setTextColor(197, 155, 39); doc.setFontSize(20); doc.setFont("helvetica", "bold"); doc.text("GESTÃO DE LOCAÇÃO - M&IC", 15, 18);
@@ -3766,7 +3837,7 @@ let badgeRep = `
       doc.text(`Repassado a Proprietários: ${prop}`, 105, 60);
 
       let tableData = [];
-      const ativosList = contratosDB.filter(c => c.ativo === 'SIM');
+      const ativosList = contratosDaCompetencia(contratosDB,mesRef);
       
       ativosList.forEach(c => {
          if(situacaoMes(c,mesRef)==='transportada'){tableData.push([{content:'Saldo transportado: '+c.inquilino+' - '+c.endereco,colSpan:6}]);return;}
@@ -3816,7 +3887,7 @@ let badgeRep = `
       lastGeneratedPdfText = `*RELATÓRIO GERENCIAL*\nSegue o relatório gerencial referente a *${mesFormatado}*.\n\nContratos Ativos: ${ativos}\nVolume Arrecadado: ${vol}\nFaturamento M&IC: ${fat}`;
       
       document.getElementById('relatorio-modal').style.display = 'flex';
-      avancarMesAutomaticamente();
+      // O relatório é consultável sem alterar a competência selecionada.
   }
 
   document.getElementById('btn-baixar-pdf').addEventListener('click', () => {
