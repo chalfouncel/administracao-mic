@@ -15,123 +15,48 @@ export default async function handler(req, res) {
         const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_KEY;
         const RESEND_KEY = process.env.RESEND_API_KEY;
 
-        // 1. QUANDO O INQUILINO PAGA (Atualiza cobrança para verde)
+        // O recebimento só é reconhecido quando há crédito (ou baixa manual identificada).
         if (payload?.event === 'PAYMENT_RECEIVED' || payload?.event === 'PAYMENT_CONFIRMED') {
-            const extRef = payload.payment?.externalReference;
-            if (extRef && typeof extRef === 'string') {
-                const [idReg, mesRef] = extRef.split('||');
-                const resGet = await fetch(`${SUPABASE_URL}/rest/v1/locacoes?id=eq.${idReg}`, {
-                    headers: { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` }
-                });
-                if (!resGet.ok) {
-                    return res.status(503).json({
-                        error: 'Falha ao consultar a locação. O pagamento precisa ser reprocessado.'
-                    });
+            const p=payload.payment;
+            const ref=/^([\w-]+)\|\|(\d{4}-(?:0[1-9]|1[0-2]))$/.exec(p?.externalReference||'');
+            if(!ref)return res.status(200).json({received:true,baixaAplicada:false,motivo:'Sem referência MIC'});
+            if(payload.event==='PAYMENT_CONFIRMED' && p.status!=='RECEIVED')
+                return res.status(200).json({received:true,baixaAplicada:false,motivo:'Aguardando crédito'});
+            const dinheiro=p.status==='RECEIVED_IN_CASH'||p.billingType==='RECEIVED_IN_CASH';
+            if((p.status!=='RECEIVED' && !dinheiro)||p.deleted||p.refunds?.length||!p.id||!Number.isFinite(p.value)||p.value<=0)
+                return res.status(200).json({received:true,baixaAplicada:false,motivo:'Sem crédito válido'});
+            const [,id,mes]=ref;
+            const url=SUPABASE_URL+'/rest/v1/locacoes';
+            const headers={apikey:SUPABASE_KEY,Authorization:'Bearer '+SUPABASE_KEY,'Content-Type':'application/json',Prefer:'return=representation'};
+            for(let tentativa=0;tentativa<3;tentativa++){
+                const r=await fetch(url+'?id=eq.'+id+'&select=id,status_cobranca',{headers,signal:AbortSignal.timeout(5000)});
+                if(!r.ok)throw Error('Consulta da cobrança indisponível');
+                const rows=await r.json();
+                if(!Array.isArray(rows)||rows.length!==1)throw Error('Locação não identificada');
+                const c=rows[0],s=JSON.parse(c.status_cobranca||'{}');
+                if(!s||typeof s!=='object'||Array.isArray(s))throw Error('Histórico inválido');
+                if(s[mes+'_revisao']||s[mes+'_emissao'])throw Error('Emissão ou revisão em andamento');
+                if(s[mes]==='transportada')return res.status(200).json({received:true,baixaAplicada:false,motivo:'Competência transportada'});
+                const idAtivo=s[mes+'_fatura_id'], link=s[mes+'_url'];
+                if(!['aguardando_asaas','recebida'].includes(s[mes])||
+                    (!idAtivo&&!link)||(idAtivo?idAtivo!==p.id:link!==p.invoiceUrl)){
+                    console.warn('Pagamento sem vínculo ativo',id,mes,p.id);
+                    return res.status(200).json({received:true,baixaAplicada:false,motivo:'Fatura não vinculada'});
                 }
-
-                const dataGet = await resGet.json();
-
-                if (!Array.isArray(dataGet) || dataGet.length !== 1) {
-                    console.error('Locação não identificada para baixa', {
-                        locacao_id: idReg,
-                        mes_ref: mesRef
-                    });
-
-                    return res.status(503).json({
-                        error: 'Não foi possível identificar a locação para registrar o pagamento.'
-                    });
-                }
-                if (dataGet && dataGet.length > 0) {
-                    let statusCobranca;
-
-                    try {
-                        statusCobranca = JSON.parse(dataGet[0].status_cobranca || '{}');
-
-                        if (statusCobranca === null ||
-                            typeof statusCobranca !== 'object' ||
-                            Array.isArray(statusCobranca)) {
-                            throw new Error('Formato inválido');
-                        }
-                    } catch (erro) {
-                        console.error('Histórico de cobranças inválido', {
-                            locacao_id: idReg,
-                            mes_ref: mesRef
-                        });
-
-                        return res.status(503).json({
-                            error: 'Histórico de cobranças inválido. Confira a locação antes de reprocessar.'
-                        });
-                    }
-                    if (statusCobranca[mesRef] === 'transportada') {
-                        console.warn('Pagamento em competência transportada: conciliar no Asaas.', {idReg, mesRef, fatura:payload.payment?.id});
-                        return res.status(200).json({recebido:true, baixaAplicada:false, motivo:'Competência transportada'});
-                    }
-                    if (statusCobranca[mesRef + '_revisao']) {
-                        return res.status(503).json({error:'Revisão em andamento. Reprocessar após a conciliação.'});
-                    }
-                    const idFaturaAtiva = statusCobranca[`${mesRef}_fatura_id`];
-                    const idFaturaDoEvento = payload.payment?.id;
-
-                    if (idFaturaAtiva && idFaturaDoEvento !== idFaturaAtiva) {
-                        console.warn('Pagamento de outra fatura na mesma competência', {
-                            locacao_id: idReg,
-                            mes_ref: mesRef,
-                            fatura_ativa: idFaturaAtiva,
-                            fatura_do_evento: idFaturaDoEvento
-                        });
-
-                        return res.status(200).json({
-                            recebido: true,
-                            baixaAplicada: false,
-                            motivo: 'Fatura diferente da ativa. Conferir pagamento no Asaas.'
-                        });
-                    }
-
-                                     if (payload.payment.status === 'RECEIVED_IN_CASH') {
-                        const linkAtivo = statusCobranca[mesRef + '_url'];
-                        if (!idFaturaDoEvento || (!idFaturaAtiva && (!linkAtivo || linkAtivo !== payload.payment.invoiceUrl))) {
-                            return res.status(409).json({error:'Confira a fatura do recebimento em dinheiro.'});
-                        }
-                        statusCobranca[mesRef + '_fatura_id'] = idFaturaDoEvento;
-                        statusCobranca[mesRef + '_dinheiro_id'] = idFaturaDoEvento;
-                    }
-                    statusCobranca[mesRef] = 'recebida';
-
-                    const statusLido = dataGet[0].status_cobranca;
-                    const filtros = new URLSearchParams({
-                        id: `eq.${idReg}`,
-                        status_cobranca: statusLido == null ? 'is.null' : `eq.${statusLido}`,
-                        select: 'id'
-                    });
-
-                    const baixa = await fetch(`${SUPABASE_URL}/rest/v1/locacoes?${filtros}`, {
-                        method: 'PATCH',
-                        headers: {
-                            'Content-Type': 'application/json',
-                            'apikey': SUPABASE_KEY,
-                            'Authorization': `Bearer ${SUPABASE_KEY}`,
-                            'Prefer': 'return=representation'
-                        },
-                        body: JSON.stringify({
-                            status_cobranca: JSON.stringify(statusCobranca)
-                        })
-                    });
-
-                    if (!baixa.ok) {
-                        return res.status(503).json({
-                            error: 'O banco não confirmou a baixa do pagamento.'
-                        });
-                    }
-
-                    const registrosAtualizados = await baixa.json();
-
-                    if (registrosAtualizados.length !== 1) {
-                        return res.status(503).json({
-                            error: 'O registro mudou durante a baixa. O evento precisa ser reprocessado.'
-                        });
-                    }
-                }
+                const recibo=s[mes+'_recibo'];
+                if(recibo?.id===p.id&&Math.round(Number(recibo.valor)*100)!==Math.round((p.originalValue??p.value)*100))
+                    return res.status(200).json({received:true,baixaAplicada:false,motivo:'Valor divergente'});
+                if(s[mes]==='recebida'&&idAtivo===p.id&&(!dinheiro||s[mes+'_dinheiro_id']===p.id))
+                    return res.status(200).json({received:true,baixaAplicada:true,repetido:true});
+                s[mes]='recebida';s[mes+'_fatura_id']=p.id;
+                if(dinheiro)s[mes+'_dinheiro_id']=p.id;
+                const q=new URLSearchParams({id:'eq.'+id,status_cobranca:c.status_cobranca==null?'is.null':'eq.'+c.status_cobranca,select:'id'});
+                const baixa=await fetch(url+'?'+q,{method:'PATCH',headers,body:JSON.stringify({status_cobranca:JSON.stringify(s)}),signal:AbortSignal.timeout(5000)});
+                if(!baixa.ok)throw Error('Banco não confirmou a baixa');
+                if((await baixa.json()).length===1)return res.status(200).json({received:true,baixaAplicada:true});
+                // Conflito: reler preservando outros meses; sem confirmação, solicitar reentrega.
             }
+            throw Error('Conflito persistente na baixa');
         }
 
         // 2. QUANDO O REPASSE/PIX É LIQUIDADO (Dispara comprovantes por e-mail)
@@ -196,6 +121,6 @@ export default async function handler(req, res) {
         return res.status(200).json({ received: true });
     } catch (error) {
         console.error("🚨 ERRO NO WEBHOOK:", error.message);
-        return res.status(200).json({ error: "Erro interno tratado", details: error.message });
+        return res.status(503).json({error:"Processamento não confirmado. Reentrega necessária."});
     }
 }
