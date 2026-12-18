@@ -1,3 +1,12 @@
+function semEstornoAtivo(p) {
+    return p?.refunds == null || (Array.isArray(p.refunds) && p.refunds.every(r=>r?.status==='CANCELLED'));
+}
+function marcarDivergencia(s,m,p) {
+    const k=m+'_divergencia_pagamento', anterior=s[k];
+    const atual=anterior && !anterior.resolvida ? anterior : {estadoAnterior:s[m]||null,ocorrencias:[],historico:anterior?[...(anterior.historico||[]),{ocorrencias:anterior.ocorrencias,resolvidaEm:anterior.resolvidaEm}]:[]};
+    if(!atual.ocorrencias.some(o=>o.id===p.id))atual.ocorrencias.push({id:p.id,valorCentavos:Math.round(p.value*100),status:p.status,registrado:new Date().toISOString()});
+    s[k]=atual; s[m]='divergencia';
+}
 function reembolsoCondValido(c,mes,l,b) {
     const v=l.cond_prop;
     let p=0;
@@ -160,6 +169,19 @@ async function processarContrato(job,res) {
         if(!paySearchRes.ok)throw Error('Consulta do recebimento indisponível. Nova tentativa automática.');
         const paySearchData = await paySearchRes.json();
         const faturasPagas = (paySearchData.data || []).filter(p => p.status === 'RECEIVED' || p.status === 'CONFIRMED');
+        if(faturasPagas.length>1){
+            const s=JSON.parse(c.status_cobranca||'{}');
+            const ativo=s[mesRef+'_fatura_id'];
+            for(const p of faturasPagas){
+                if(p.id&&p.id!==ativo&&p.externalReference===extRef&&Number.isFinite(p.value)&&p.value>0)marcarDivergencia(s,mesRef,p);
+            }
+            if(s[mesRef]==='divergencia'){
+                const query=new URLSearchParams({id:'eq.'+idReg,status_cobranca:c.status_cobranca==null?'is.null':'eq.'+c.status_cobranca,select:'id'});
+                const r=await fetch(SUPABASE_URL+'/rest/v1/locacoes?'+query,{method:'PATCH',headers:{apikey:SUPABASE_KEY,Authorization:'Bearer '+SUPABASE_KEY,'Content-Type':'application/json',Prefer:'return=representation'},body:JSON.stringify({status_cobranca:JSON.stringify(s)})});
+                if(!r.ok||(await r.json()).length!==1)throw Error('Não foi possível registrar a duplicidade. Nenhum repasse autorizado.');
+            }
+            return res.status(409).json({error:'Mais de uma fatura paga/confirmada. Regularize no Asaas antes de qualquer repasse.'});
+        }
         if(paySearchRes.ok && !paySearchData.hasMore && faturasPagas.length===1 && faturasPagas[0].status==='CONFIRMED')
             return res.status(202).json({pending:true,message:'Aguardando crédito efetivo no Asaas.'});
 
@@ -175,7 +197,7 @@ async function processarContrato(job,res) {
 
         const cobrancas = JSON.parse(c.status_cobranca || '{}');
         if (!paySearchRes.ok || paySearchData.hasMore || faturasPagas.length !== 1 ||
-            faturasPagas[0].deleted || faturasPagas[0].refunds?.length || faturasPagas[0].billingType==='RECEIVED_IN_CASH' || faturasPagas[0].externalReference !== extRef ||
+            faturasPagas[0].deleted || !semEstornoAtivo(faturasPagas[0]) || faturasPagas[0].billingType==='RECEIVED_IN_CASH' || faturasPagas[0].externalReference !== extRef ||
             cobrancas[mesRef] !== 'recebida' || cobrancas[mesRef+'_revisao'] ||
             (cobrancas[mesRef+'_fatura_id'] && cobrancas[mesRef+'_fatura_id'] !== faturasPagas[0].id)) {
             return res.status(409).json({error:'Pagamento não confirmado para esta competência.'});
@@ -306,7 +328,7 @@ async function processarContrato(job,res) {
             const aDistribuir=Math.round((valProprietario+valMIC+valCondominioPix)*100);
             if(p.status==='CONFIRMED')return res.status(202).json({pending:true,message:'Aguardando crédito do aluguel no Asaas.'});
             const [r]=await filaRequest('/mic_boletos_cond?contrato=eq.'+idReg+'&mes=eq.'+mesRef,'GET');
-            if(!r||r.fatura!==p.id||p.status!=='RECEIVED'||p.refunds?.length||Number(r.total)!==boleto.total||
+            if(!r||r.fatura!==p.id||p.status!=='RECEIVED'||!semEstornoAtivo(p)||Number(r.total)!==boleto.total||
               !Number.isFinite(p.netValue)||Math.round(p.netValue*100)<aDistribuir||
               Math.round(p.value*100)!==aDistribuir+299||statusRepasse[mesRef+'_cond_asaas_id'])
                 return res.status(409).json({error:'Aluguel sem crédito suficiente ou reserva divergente.'});
