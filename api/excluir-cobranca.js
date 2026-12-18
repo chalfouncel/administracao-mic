@@ -46,7 +46,7 @@ export default async function handler(req, res) {
         if (locacao?.user_email?.toLowerCase() !== usuario.email.toLowerCase())
             return res.status(403).json({error:'Operação restrita ao responsável pela locação.'});
         const estado=objeto(locacao.status_cobranca);
-        if(estado[mes_ref]==='estorno')return res.status(409).json({error:'Estorno em conferência. Exclusão bloqueada.'});
+        if(['estorno','divergencia'].includes(estado[mes_ref]))return res.status(409).json({error:'Pendência financeira em conferência. Exclusão bloqueada.'});
         const chave = mes_ref + '_revisao';
         const pendencia = estado[chave];
         const referencia = locacao_id + '||' + mes_ref;
@@ -348,7 +348,7 @@ async function revisarFatura(req,res,user) {
         const recibo = req.body.reciboBase64;
         const operacao=mes+'_revisao';
         exigir(!st[operacao],'Já existe uma operação registrada. Confira o Asaas e o painel antes de prosseguir.');
-        exigir(!['recebida','transportada'].includes(st[mes]),'Competência recebida ou transportada.');
+        exigir(!['recebida','transportada','estorno','divergencia'].includes(st[mes]),'Competência recebida, transportada ou em conferência financeira.');
         const busca=await chamar(api+'?externalReference='+encodeURIComponent(ref),{headers:ah});
         exigir(Array.isArray(busca?.data) && !busca.hasMore,'Consulta de faturas incompleta.');
         const ativas=busca.data.filter(p=>!p.deleted && p.status!=='REFUNDED');
