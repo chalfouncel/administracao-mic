@@ -1,3 +1,6 @@
+function semEstornoAtivo(p) {
+    return p?.refunds == null || (Array.isArray(p.refunds) && p.refunds.every(r=>r?.status==='CANCELLED'));
+}
 import {createHash,createHmac} from 'node:crypto';
 const db='https://uztsmkhlvoemjbbyebcr.supabase.co';
 const api='https://api.asaas.com/v3';
@@ -37,7 +40,7 @@ async function validarAluguel(s,mes,id,contrato,b,rev){
   const rec=s[mes+'_recibo'];
   const esperado=rev?.id===id ? rev.previa?.novoTotalCentavos : rec?.id===id ? cents(rec.valor) : null;
   validar(Number.isSafeInteger(esperado) && cents(p.value)===esperado && cents(p.netValue)>=esperado-299,'Valor do aluguel divergente, incompleto ou sem recibo da competência.');
-  validar(p.id===id && p.externalReference===contrato+'||'+mes && p.status==='RECEIVED' && !p.deleted && !p.refunds?.length &&
+  validar(p.id===id && p.externalReference===contrato+'||'+mes && p.status==='RECEIVED' && !p.deleted && semEstornoAtivo(p) &&
      cents(p.netValue)>=b.total && cents(p.value)-299>=b.total,'Aluguel ainda não recebido integralmente ou insuficiente. Pagamento bloqueado.');
 }
 
