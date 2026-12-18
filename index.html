@@ -1315,17 +1315,32 @@ function conferirCond(i){
     atualizarInterfaceGeral();
   }
 
+  function pendenciaFinanceiraMic(status){return ['estorno','divergencia'].includes(status);}
   function avisoEstorno(c,m){
       const s=JSON.parse(c.status_cobranca||'{}'),r=JSON.parse(c.status_repasse||'{}');
       const tipo=s[m+'_estorno']?.evento;
-      const nome=tipo==='PAYMENT_REFUNDED'?'Estorno integral':tipo==='PAYMENT_PARTIALLY_REFUNDED'?'Estorno parcial':'Estorno em análise';
+      const nome=s[m]==='divergencia'?'Pagamento duplicado ou sem vínculo':tipo==='PAYMENT_REFUNDED'?'Estorno integral':tipo==='PAYMENT_PARTIALLY_REFUNDED'?'Estorno parcial':'Estorno em análise';
       const pago=r[m]==='recebida'||['prop','mic','cond'].some(k=>r[m+'_'+k]==='pago');
-      return nome+' · '+m+' · '+(c.inquilino||'Contrato '+c.id)+(pago?' — Já houve repasse. Confira os valores transferidos.':' — Operação bloqueada. Confira no Asaas.');
+      const ocorrencias=s[m]==='divergencia'?(s[m+'_divergencia_pagamento']?.ocorrencias||[]):[];
+      const detalhes=ocorrencias.map(o=>String(o.id)+' ('+fmtMoeda(o.valorCentavos/100)+')').join('; ');
+      return nome+' — '+m+' — '+(c.inquilino||'Contrato '+c.id)+(pago?' - Já houve repasse. Confira os valores transferidos.':' - Operação bloqueada. Confira no Asaas.')+(detalhes?' Fatura ativa: '+(s[m+'_fatura_id']||'não identificada')+'. Ocorrências: '+detalhes+'.':'');
   }
   function cartaoEstorno(c,m,container){
-      if(situacaoMes(c,m)!=='estorno')return false;
+      if(!pendenciaFinanceiraMic(situacaoMes(c,m)))return false;
       const card=document.createElement('div');card.className='card';card.style.color='#991b1b';
-      card.textContent=avisoEstorno(c,m);container.appendChild(card);return true;
+      const msg=document.createElement('p');msg.textContent=avisoEstorno(c,m);card.appendChild(msg);
+      const s=JSON.parse(c.status_cobranca||'{}'),e=s[m+'_estorno'];
+      if(s[m+'_fatura_id']&&!(!e?.resolvido&&['PAYMENT_REFUNDED','PAYMENT_PARTIALLY_REFUNDED'].includes(e?.evento))){
+          const b=document.createElement('button');b.className='btn btn-dark';b.type='button';b.textContent='Conferir regularização no Asaas';card.appendChild(b);
+          const situacao=document.createElement('p');situacao.setAttribute('role','status');card.appendChild(situacao);
+          b.onclick=async()=>{b.disabled=true;situacao.textContent='Consultando faturas. Nenhum valor será movimentado.';
+              try{const resposta=await fetch('/api/asaas',{method:'POST',headers:{Authorization:'Bearer '+(getLocalSession()?.access_token||''),'Content-Type':'application/json'},body:JSON.stringify({acao:'reconciliar_pendencia',externalReference:c.id+'||'+m})});
+                  const dados=await resposta.json();if(!resposta.ok)throw Error(dados.error||'Não foi possível confirmar a regularização.');
+                  situacao.textContent=dados.mensagem;await carregarImoveis();
+              }catch(e){situacao.textContent=e.message;}finally{b.disabled=false;}
+          };
+      }
+      container.appendChild(card);return true;
   }
   function atualizarInterfaceGeral() {
     const aviso=document.getElementById('mic-estornos');
@@ -1333,7 +1348,7 @@ function conferirCond(i){
         const pendencias=[];
         for(const c of contratosDB){
             let s;try{s=JSON.parse(c.status_cobranca||'{}')||{}}catch{continue}
-            for(const m of Object.keys(s))if(/^\d{4}-\d{2}$/.test(m)&&s[m]==='estorno')pendencias.push(avisoEstorno(c,m));
+            for(const m of Object.keys(s))if(/^\d{4}-\d{2}$/.test(m)&&pendenciaFinanceiraMic(s[m]))pendencias.push(avisoEstorno(c,m));
         }
         aviso.hidden=!pendencias.length;aviso.textContent=pendencias.join(' • ');
     }
@@ -2946,14 +2961,14 @@ function valorNaCompetencia(c, mes, campo) {
          let sC = {}; try{ sC = JSON.parse(c.status_cobranca || '{}'); }catch(e){}
          let sR = {}; try{ sR = JSON.parse(c.status_repasse || '{}'); }catch(e){}
          const emAndamento = (sC[mesRef] === 'aguardando_asaas' || sC[mesRef] === 'recebida') && sR[mesRef] !== 'recebida';
-         return sC[mesRef]==='estorno' || isMarcado || emAndamento || Boolean(sC[mesRef+'_emissao']);
+         return pendenciaFinanceiraMic(sC[mesRef]) || isMarcado || emAndamento || Boolean(sC[mesRef+'_emissao']);
      });
 
      if(marcados.length === 0) return alert('Nenhum imóvel disponível para envio.');
 
      const mensagens = [];
      for (const c of marcados) {
-         if(situacaoMes(c,mesRef)==='estorno')continue;
+         if(pendenciaFinanceiraMic(situacaoMes(c,mesRef)))continue;
          const id = c.id || c._tempId;
          const cobranca = tipo === 'cobranca';
          if(!cobranca && registroCond(c,mesRef))continue;
@@ -3105,7 +3120,7 @@ function valorNaCompetencia(c, mes, campo) {
       let sC = {}; try{ sC = JSON.parse(c.status_cobranca || '{}'); }catch(e){}
       let sR = {}; try{ sR = JSON.parse(c.status_repasse || '{}'); }catch(e){}
       const emAndamento = (sC[mesRef] === 'aguardando_asaas' || sC[mesRef] === 'recebida') && sR[mesRef] !== 'recebida';
-      return sC[mesRef]==='estorno' || isMarcado || emAndamento || Boolean(sC[mesRef+'_emissao']);
+      return pendenciaFinanceiraMic(sC[mesRef]) || isMarcado || emAndamento || Boolean(sC[mesRef+'_emissao']);
     });
 
     if (contratosExibir.length === 0) { container.innerHTML = '<div style="grid-column: 1/-1; text-align:center; padding:20px;">Nenhum imóvel pendente de cobrança ou marcado.</div>'; return; }
@@ -3350,7 +3365,7 @@ function valorNaCompetencia(c, mes, campo) {
       let sC = {}; try{ sC = JSON.parse(c.status_cobranca || '{}'); }catch(e){}
       let sR = {}; try{ sR = JSON.parse(c.status_repasse || '{}'); }catch(e){}
       const emAndamento = (sC[mesRef] === 'aguardando_asaas' || sC[mesRef] === 'recebida') && sR[mesRef] !== 'recebida';
-      return sC[mesRef]==='estorno' || isMarcado || emAndamento || Boolean(sC[mesRef+'_emissao']) || (sC[mesRef]==='recebida' && Boolean(registroCond(c,mesRef)));
+      return pendenciaFinanceiraMic(sC[mesRef]) || isMarcado || emAndamento || Boolean(sC[mesRef+'_emissao']) || (sC[mesRef]==='recebida' && Boolean(registroCond(c,mesRef)));
     });
 
     if (contratosExibir.length === 0) { container.innerHTML = '<div style="grid-column: 1/-1; text-align:center; color:#64748b; padding:20px;">Nenhum imóvel pendente de repasse ou marcado.</div>'; return; }
@@ -3733,6 +3748,7 @@ function valorNaCompetencia(c, mes, campo) {
 
           let badgeCob = `<span style="background:#fef9c3; color:#a16207; padding:4px 8px; border-radius:4px; font-size:0.75rem; font-weight:bold;">⏳ Pendente</span>`;
           if(cobStatus==='estorno') badgeCob='<strong style="color:#be123c">Estorno · conferir</strong>';
+          if(cobStatus==='divergencia') badgeCob='<strong style="color:#be123c">Pagamento divergente</strong>';
           if (cobStatus === 'aguardando_asaas') badgeCob = `<span style="background:#fef08a; color:#a16207; padding:4px 8px; border-radius:4px; font-size:0.75rem; font-weight:bold;">⏳ Link Gerado (Asaas)</span>`;
           if (cobStatus === 'recebida') badgeCob = `<span style="background:#dcfce7; color:#166534; padding:4px 8px; border-radius:4px; font-size:0.75rem; font-weight:bold;">✅ Pago pelo Inquilino</span>`;
 
@@ -3786,6 +3802,9 @@ let badgeRep = `
               acaoOuErroHtml = `<button class="btn btn-gold" style="padding: 4px 8px; font-size:0.75rem;" onclick="setTab('repasse', document.getElementById('mic-tab-repasse'))">Ir para Repasses</button>`;
           }
 
+          if(cobStatus==='divergencia'){
+              acaoOuErroHtml=repStatus==='recebida'?'Divergência após repasse. Confira faturas na aba Cobrança.':'Pagamento divergente. Fechamento bloqueado. Confira na aba Cobrança.';
+          }
           if(cobStatus==='estorno'){
               acaoOuErroHtml=repStatus==='recebida'?'Estorno após repasse. Conferir no Asaas.':'Estorno em conferência. Fechamento bloqueado.';
           }
