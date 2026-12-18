@@ -1,4 +1,32 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
+function semEstornoAtivo(p) {
+    return p?.refunds == null || (Array.isArray(p.refunds) && p.refunds.every(r=>r?.status==='CANCELLED'));
+}
+function marcarDivergencia(s,m,p) {
+    const k=m+'_divergencia_pagamento', anterior=s[k];
+    const atual=anterior && !anterior.resolvida ? anterior : {estadoAnterior:s[m]||null,ocorrencias:[],historico:anterior?[...(anterior.historico||[]),{ocorrencias:anterior.ocorrencias,resolvidaEm:anterior.resolvidaEm}]:[]};
+    if(!atual.ocorrencias.some(o=>o.id===p.id))atual.ocorrencias.push({id:p.id,valorCentavos:Math.round(p.value*100),status:p.status,registrado:new Date().toISOString()});
+    s[k]=atual; s[m]='divergencia';
+}
+function estornoIntegralConfirmado(p) {
+    const valor=Math.round(p?.value*100);
+    return p?.status==='REFUNDED' && Number.isSafeInteger(valor) && valor>0 &&
+       Array.isArray(p.refunds) && p.refunds.every(r=>['DONE','CANCELLED'].includes(r?.status)) &&
+       p.refunds.reduce((n,r)=>n+(r.status==='DONE'&&Number.isFinite(r.value)&&r.value>0?Math.round(r.value*100):0),0)>=valor;
+}
+async function consultarPagamentoAtual(id,ref) {
+    if(!process.env.ASAAS_API_KEY)throw Error('Asaas sem configuração');
+    const r=await fetch('https://api.asaas.com/v3/payments/'+encodeURIComponent(id),{headers:{access_token:process.env.ASAAS_API_KEY},signal:AbortSignal.timeout(7000)});
+    if(!r.ok)throw Error('Consulta ao Asaas indisponível');
+    const p=await r.json();
+    if(p?.id!==id||p.externalReference!==ref)throw Error('Identificação da fatura divergente');
+    return p;
+}
+function creditoValido(p,s,m) {
+    const rec=s[m+'_recibo'];
+    return p.status==='RECEIVED' && !p.deleted && p.billingType!=='RECEIVED_IN_CASH' && semEstornoAtivo(p) &&
+        Number.isFinite(p.value)&&p.value>0 && (!rec||rec.id!==p.id||Math.round(Number(rec.valor)*100)===Math.round((p.originalValue??p.value)*100));
+}
 export default async function handler(req, res) {
     if (req.method !== 'POST') return res.status(405).send('Método não permitido');
 
@@ -16,7 +44,7 @@ export default async function handler(req, res) {
         const RESEND_KEY = process.env.RESEND_API_KEY;
 
         const tipos = new Map([['PAYMENT_REFUND_IN_PROGRESS',1],['PAYMENT_PARTIALLY_REFUNDED',2],['PAYMENT_REFUNDED',3]]);
-        if(tipos.has(payload?.event)) {
+        if(tipos.has(payload?.event)||payload?.event==='PAYMENT_REFUND_DENIED') {
             const p=payload.payment;
             const ref=/^([\w-]+)\|\|(\d{4}-(?:0[1-9]|1[0-2]))$/.exec(p?.externalReference||'');
             if(!ref)return res.status(200).json({received:true,estornoAplicado:false,motivo:'Sem referência MIC'});
@@ -33,12 +61,40 @@ export default async function handler(req, res) {
                 if(!ativo && s[m+'_emissao'])throw Error('Emissão em curso');
                 if(ativo?ativo!==p.id:(!p.invoiceUrl||s[m+'_url']!==p.invoiceUrl))
                     return res.status(200).json({received:true,estornoAplicado:false,motivo:'Fatura não vinculada'});
-                const anterior=s[key];
-                if(anterior?.id===p.id && s[m]==='estorno' && tipos.get(anterior.evento)>=tipos.get(payload.event))
+                const anterior=s[key], divergente=s[m+'_divergencia_pagamento']&&!s[m+'_divergencia_pagamento'].resolvida;
+                const negado=payload.event==='PAYMENT_REFUND_DENIED';
+                if(negado){
+                    if(anterior?.id===p.id&&['PAYMENT_REFUNDED','PAYMENT_PARTIALLY_REFUNDED'].includes(anterior.evento))
+                        return res.status(200).json({received:true,estornoAplicado:false,motivo:'Estorno efetivado permanece em conferência'});
+                    if(s[m+'_revisao']||s[m+'_emissao']||(!anterior&&!['recebida','aguardando_asaas','divergencia'].includes(s[m])))
+                        return res.status(200).json({received:true,estornoAplicado:false,motivo:'Competência exige conferência'});
+                    const atual=await consultarPagamentoAtual(p.id,p.externalReference);
+                    if(!creditoValido(atual,s,m)){
+                        // Nunca confirma com base apenas no evento de negação.
+                        s[key]={...(anterior||{}),id:p.id,evento:'PAYMENT_REFUND_IN_PROGRESS',eventoId:payload.id,registrado:new Date().toISOString(),estadoAnterior:anterior?.estadoAnterior||s[m],resolvido:false};
+                        s[m]=divergente?'divergencia':'estorno';
+                        const q=new URLSearchParams({id:'eq.'+id,status_cobranca:'eq.'+c.status_cobranca,select:'id'});
+                        const bloqueio=await fetch(url+'?'+q,{method:'PATCH',headers,body:JSON.stringify({status_cobranca:JSON.stringify(s)}),signal:AbortSignal.timeout(5000)});
+                        if(!bloqueio.ok)throw Error('Falha ao registrar pendência de estorno');
+                        if((await bloqueio.json()).length!==1)continue;
+                        throw Error('Asaas ainda não confirmou crédito livre de estorno');
+                    }
+                    if(anterior?.evento==='PAYMENT_REFUND_DENIED'&&anterior.resolvido)
+                        return res.status(200).json({received:true,estornoAplicado:true,repetido:true});
+                    s[key]={...(anterior||{}),id:p.id,evento:'PAYMENT_REFUND_DENIED',eventoId:payload.id,
+                        eventoAnterior:anterior?.evento,resolvido:true,resolvidoEm:new Date().toISOString(),estadoAnterior:anterior?.estadoAnterior||s[m]};
+                    s[m]=divergente?'divergencia':'recebida';s[m+'_fatura_id']=p.id;
+                }else{
+                if(anterior?.id===p.id && anterior.resolvido && payload.event==='PAYMENT_REFUND_IN_PROGRESS'){
+                    const atual=await consultarPagamentoAtual(p.id,p.externalReference);
+                    if(creditoValido(atual,s,m))return res.status(200).json({received:true,estornoAplicado:false,motivo:'Estorno anterior já negado'});
+                }
+                if(anterior?.id===p.id && !anterior.resolvido && (s[m]==='estorno'||divergente) && tipos.get(anterior.evento)>=tipos.get(payload.event))
                     return res.status(200).json({received:true,estornoAplicado:true,repetido:true});
                 s[key]={id:p.id,evento:payload.event,eventoId:payload.id,data:payload.dateCreated,registrado:new Date().toISOString(),
                     estadoAnterior:anterior?.estadoAnterior||s[m]};
-                s[m]='estorno';s[m+'_fatura_id']=p.id;
+                s[m]=divergente?'divergencia':'estorno';s[m+'_fatura_id']=p.id;
+                }
                 const query=new URLSearchParams({id:'eq.'+id,status_cobranca:'eq.'+c.status_cobranca,select:'id'});
                 const patch=await fetch(url+'?'+query,{method:'PATCH',headers,body:JSON.stringify({status_cobranca:JSON.stringify(s)}),signal:AbortSignal.timeout(5000)});
                 if(!patch.ok)throw Error('Falha ao registrar estorno');
@@ -55,7 +111,7 @@ export default async function handler(req, res) {
             if(payload.event==='PAYMENT_CONFIRMED' && p.status!=='RECEIVED')
                 return res.status(200).json({received:true,baixaAplicada:false,motivo:'Aguardando crédito'});
             const dinheiro=p.status==='RECEIVED_IN_CASH'||p.billingType==='RECEIVED_IN_CASH';
-            if((p.status!=='RECEIVED' && !dinheiro)||p.deleted||p.refunds?.length||!p.id||!Number.isFinite(p.value)||p.value<=0)
+            if((p.status!=='RECEIVED' && !dinheiro)||p.deleted||!semEstornoAtivo(p)||!p.id||!Number.isFinite(p.value)||p.value<=0)
                 return res.status(200).json({received:true,baixaAplicada:false,motivo:'Sem crédito válido'});
             const [,id,mes]=ref;
             const url=SUPABASE_URL+'/rest/v1/locacoes';
@@ -68,8 +124,22 @@ export default async function handler(req, res) {
                 const c=rows[0],s=JSON.parse(c.status_cobranca||'{}');
                 if(!s||typeof s!=='object'||Array.isArray(s))throw Error('Histórico inválido');
                 if(s[mes+'_revisao']||s[mes+'_emissao'])throw Error('Emissão ou revisão em andamento');
-                if(s[mes]==='transportada')return res.status(200).json({received:true,baixaAplicada:false,motivo:'Competência transportada'});
                 const idAtivo=s[mes+'_fatura_id'], link=s[mes+'_url'];
+                const corresponde=idAtivo?idAtivo===p.id:Boolean(link&&link===p.invoiceUrl);
+                if(!corresponde||s[mes]==='transportada'){
+                    const k=mes+'_divergencia_pagamento', anterior=s[k];
+                    if(anterior?.ocorrencias?.some(o=>o.id===p.id)||(anterior?.historico||[]).some(h=>h.ocorrencias?.some(o=>o.id===p.id))){
+                        if(!anterior.resolvida&&anterior.ocorrencias?.some(o=>o.id===p.id))return res.status(200).json({received:true,baixaAplicada:false,divergencia:true,repetido:true});
+                        if(estornoIntegralConfirmado(await consultarPagamentoAtual(p.id,p.externalReference)))
+                            return res.status(200).json({received:true,baixaAplicada:false,motivo:'Duplicidade já regularizada'});
+                    }
+                    marcarDivergencia(s,mes,p);
+                    const q=new URLSearchParams({id:'eq.'+id,status_cobranca:c.status_cobranca==null?'is.null':'eq.'+c.status_cobranca,select:'id'});
+                    const alerta=await fetch(url+'?'+q,{method:'PATCH',headers,body:JSON.stringify({status_cobranca:JSON.stringify(s)}),signal:AbortSignal.timeout(5000)});
+                    if(!alerta.ok)throw Error('Banco não registrou divergência');
+                    if((await alerta.json()).length===1)return res.status(200).json({received:true,baixaAplicada:false,divergencia:true,motivo:'Pagamento sem vínculo com a fatura ativa'});
+                    continue;
+                }
                 if(!['aguardando_asaas','recebida'].includes(s[mes])||
                     (!idAtivo&&!link)||(idAtivo?idAtivo!==p.id:link!==p.invoiceUrl)){
                     console.warn('Pagamento sem vínculo ativo',id,mes,p.id);
