@@ -1,3 +1,12 @@
+function semEstornoAtivo(p) {
+    return p?.refunds == null || (Array.isArray(p.refunds) && p.refunds.every(r=>r?.status==='CANCELLED'));
+}
+function estornoIntegralConfirmado(p) {
+    const valor=Math.round(p?.value*100);
+    return p?.status==='REFUNDED' && Number.isSafeInteger(valor) && valor>0 &&
+       Array.isArray(p.refunds) && p.refunds.every(r=>['DONE','CANCELLED'].includes(r?.status)) &&
+       p.refunds.reduce((n,r)=>n+(r.status==='DONE'&&Number.isFinite(r.value)&&r.value>0?Math.round(r.value*100):0),0)>=valor;
+}
 function reembolsoCondValido(c,mes,l,b) {
     const v=l.cond_prop;
     let p=0;
@@ -133,7 +142,10 @@ export default async function handler(req, res) {
             res.setHeader('Cache-Control','private, no-store');
             return res.status(200).json(await datasDoGerencial(c,estado,mes,externalReference,API_KEY));
         }
-        if(estado[mes]==='estorno')return res.status(409).json({error:'Estorno em conferência. Verifique a fatura no Asaas.'});
+        if(req.body?.acao==='reconciliar_pendencia'){
+            return await reconciliarPendencia({res,c,estado,mes,id,externalReference,tabela,headers,API_KEY});
+        }
+        if(['estorno','divergencia'].includes(estado[mes]))return res.status(409).json({error:'Pendência financeira em conferência. Verifique a fatura no Asaas.'});
         if (req.body?.acao==='conferir_pagamento') {
             return await conferirPagamento({res,c,estado,mes,id,externalReference,tabela,headers,API_KEY});
         }
@@ -396,7 +408,7 @@ async function conferirPagamento({res,c,estado,mes,id,externalReference,tabela,h
         (faturaId?fatura.id!==faturaId:fatura.invoiceUrl!==link)) {
         return res.status(409).json({error:'A fatura do Asaas não corresponde à cobrança ativa desta competência.'});
     }
-    if (fatura.status!=='RECEIVED' || fatura.billingType==='RECEIVED_IN_CASH' || fatura.refunds?.length) {
+    if (fatura.status!=='RECEIVED' || fatura.billingType==='RECEIVED_IN_CASH' || !semEstornoAtivo(fatura)) {
         return res.status(200).json({recebida:false,mensagem:'Status no Asaas: '+(fatura.status||'indisponível')+'. A baixa exige pagamento recebido, sem estorno.'});
     }
 
@@ -420,6 +432,48 @@ async function conferirPagamento({res,c,estado,mes,id,externalReference,tabela,h
 }
 
 
+// Ação administrativa de conferência: não cancela, cobra, estorna nem transfere.
+async function reconciliarPendencia({res,c,estado,mes,id,externalReference,tabela,headers,API_KEY}){
+    const bloquear=error=>res.status(409).json({error});
+    if(!['estorno','divergencia'].includes(estado[mes])||estado[mes+'_revisao']||estado[mes+'_emissao'])
+        return bloquear('Não há pendência elegível para conferência.');
+    const principal=estado[mes+'_fatura_id'],div=estado[mes+'_divergencia_pagamento'],est=estado[mes+'_estorno'];
+    if(!principal||div?.estadoAnterior==='transportada'||(estado[mes]==='divergencia'&&(!div||div.resolvida||!div.ocorrencias?.length))||(estado[mes]==='estorno'&&(!est||est.resolvido||!['PAYMENT_REFUND_IN_PROGRESS','PAYMENT_REFUNDED','PAYMENT_PARTIALLY_REFUNDED'].includes(est.evento))))return bloquear('Não há fatura original inequívoca. Confira o histórico antes de qualquer regularização.');
+    if(est&&!est.resolvido&&['PAYMENT_REFUNDED','PAYMENT_PARTIALLY_REFUNDED'].includes(est.evento))
+        return bloquear('A fatura original teve devolução efetivada. Exige tratamento financeiro manual.');
+    const get=async caminho=>{
+        const r=await fetch('https://api.asaas.com/v3/payments'+caminho,{headers:{access_token:API_KEY},signal:AbortSignal.timeout(8000)});
+        if(!r.ok)throw Error('Consulta ao Asaas indisponível');
+        return r.json();
+    };
+    const [p,list]=await Promise.all([get('/'+encodeURIComponent(principal)),get('?externalReference='+encodeURIComponent(externalReference)+'&limit=100')]);
+    const rec=estado[mes+'_recibo'];
+    if(p.id!==principal||p.externalReference!==externalReference||p.deleted||p.status!=='RECEIVED'||p.billingType==='RECEIVED_IN_CASH'||!semEstornoAtivo(p)||
+       !Number.isFinite(p.value)||p.value<=0||(rec?.id===p.id&&Math.round(Number(rec.valor)*100)!==Math.round((p.originalValue??p.value)*100)))
+        return bloquear('A fatura original ainda não possui crédito íntegro confirmado.');
+    if(est&&!est.resolvido&&est.evento==='PAYMENT_REFUND_IN_PROGRESS'&&!(Array.isArray(p.refunds)&&p.refunds.some(r=>r.status==='CANCELLED')))
+        return bloquear('O cancelamento do estorno ainda não foi confirmado pelo Asaas.');
+    if(!Array.isArray(list.data)||list.hasMore||list.data.filter(f=>f.id===principal&&f.status==='RECEIVED'&&!f.deleted&&semEstornoAtivo(f)).length!==1)
+        return bloquear('A listagem das faturas não confirmou uma única fatura original. Confira novamente.');
+    const outros=list.data.filter(f=>f.id!==principal);
+    if(outros.some(f=>f.externalReference!==externalReference||(!estornoIntegralConfirmado(f)&&!(f.deleted&&['PENDING','OVERDUE'].includes(f.status)))))
+        return bloquear('Ainda existe outra fatura sem regularização na competência. Confira no Asaas.');
+    if(div&&!div.resolvida){
+        for(const o of div.ocorrencias||[]){
+            const outra=await get('/'+encodeURIComponent(o.id));
+            if(outra.id!==o.id||outra.externalReference!==externalReference||Math.round(outra.value*100)!==o.valorCentavos||!estornoIntegralConfirmado(outra))
+                return bloquear('O segundo pagamento ainda não tem estorno integral confirmado.');
+        }
+        estado[mes+'_divergencia_pagamento']={...div,resolvida:true,resolvidaEm:new Date().toISOString()};
+    }
+    if(est&&!est.resolvido)estado[mes+'_estorno']={...est,eventoAnterior:est.evento,evento:'PAYMENT_REFUND_DENIED',resolvido:true,resolvidoEm:new Date().toISOString()};
+    estado[mes]='recebida';
+    const q=new URLSearchParams({id:'eq.'+id,user_email:'eq.'+c.user_email,status_cobranca:'eq.'+c.status_cobranca,select:'id'});
+    const r=await fetch(tabela+'?'+q,{method:'PATCH',headers,body:JSON.stringify({status_cobranca:JSON.stringify(estado)})});
+    if(!r.ok||(await r.json()).length!==1)return bloquear('O registro mudou durante a consulta. Atualize o painel.');
+    return res.status(200).json({success:true,mensagem:'Conferência concluída. Crédito original íntegro e pendência regularizada.'});
+}
+
 // Conciliação de leitura: nunca efetua POST bancário. Reserva sem correspondência não é liberada.
 async function conciliarCobrancas(){
     const sk=process.env.SUPABASE_SERVICE_KEY,ak=process.env.ASAAS_API_KEY;
@@ -437,7 +491,7 @@ async function conciliarCobrancas(){
             const [c]=await call('/locacoes?id=eq.'+encodeURIComponent(job.contrato)+'&select=id,status_cobranca');
             const mes=job.mes, ref=job.contrato+'||'+mes, s=JSON.parse(c?.status_cobranca||'{}'), reserva=s[mes+'_emissao'];
             const id=s[mes+'_fatura_id'],link=s[mes+'_url'];
-            if(s[mes]==='estorno'||s[mes+'_revisao']||s[mes]==='transportada'||s[mes]==='recebida'){situacao='ignorada';return}
+            if(['estorno','divergencia'].includes(s[mes])||s[mes+'_revisao']||s[mes]==='transportada'||s[mes]==='recebida'){situacao='ignorada';return}
             if(!reserva&&s[mes]!=='aguardando_asaas'){situacao='ignorada';return}
             if(!reserva&&!id&&!link){situacao='sem_vinculo';return}
             const url=api+'/payments'+(id?'/'+encodeURIComponent(id):'?externalReference='+encodeURIComponent(ref));
@@ -447,7 +501,7 @@ async function conciliarCobrancas(){
             if(d.hasMore||list.length>1){situacao='multipla';return}
             if(!list.length){situacao=reserva?'emissao_sem_resposta':'sem_fatura';return}
             const p=list[0];
-            if(!p?.id||p.deleted||p.refunds?.length||p.externalReference!==ref||!p.invoiceUrl||!Number.isFinite(p.value)||p.value<=0||
+            if(!p?.id||p.deleted||!semEstornoAtivo(p)||p.externalReference!==ref||!p.invoiceUrl||!Number.isFinite(p.value)||p.value<=0||
                 (id&&p.id!==id)||(link&&p.invoiceUrl!==link)){situacao='divergente';return}
             if(reserva){
                 if(!reserva.cliente||p.customer!==reserva.cliente||p.dueDate!==reserva.vencimento||
