@@ -345,6 +345,7 @@ async function revisarFatura(req,res,user) {
         exigir(user.email.toLowerCase()===row.user_email?.toLowerCase(),'Operação restrita ao responsável pelo cadastro.',403);
         const st=objeto(row.status_cobranca), meses=objeto(row.lancamentos_mensais);
         const registro=meses[mes] || {};
+        exigir(!registro.compensacao_cond||acao==='excluir','Cobrança com compensação de condomínio: revisão e transporte exigem conferência manual.');
         const recibo = req.body.reciboBase64;
         const operacao=mes+'_revisao';
         exigir(!st[operacao],'Já existe uma operação registrada. Confira o Asaas e o painel antes de prosseguir.');
@@ -372,6 +373,7 @@ async function revisarFatura(req,res,user) {
         let destino;
         if(transportar){
             destino=meses[previa.destino] ||= {};
+            exigir(!destino.compensacao_cond,'Competência seguinte possui compensação de condomínio; transporte exige conferência manual.');
             exigir(!destino.boleto_cond,'A competência seguinte já possui boleto de condomínio. Confira o saldo manualmente.');
             exigir(!st[previa.destino] && !st[previa.destino+'_url'] && !destino.transporte_recebido,'A competência seguinte já tem cobrança ou transporte.');
             const futuras=await chamar(api+'?externalReference='+encodeURIComponent(id+'||'+previa.destino),{headers:ah});

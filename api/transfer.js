@@ -94,20 +94,34 @@ async function processarContrato(job,res) {
         let vTaxaAdm = pM(valorNaCompetencia(c,mesRef,'taxa_adm_fixa'));
         
         const boleto=lMes.boleto_cond;
+        if(c.cond_boleto===true&&!boleto)return res.status(409).json({error:'Retenção habilitada, mas boleto ainda não vinculado. Confira antes de autorizar.'});
+        const vinculo=boleto?.pos_recebimento;
+        const compensacao=lMes.compensacao_cond;
+        const ajuste=compensacao?.valor??0;
+        if(compensacao){
+            const anterior=JSON.parse(c.lancamentos_mensais||'{}')[compensacao.origem]?.boleto_cond?.pos_recebimento;
+            const sc=JSON.parse(c.status_cobranca||'{}'),sr=JSON.parse(c.status_repasse||'{}');
+            if(!Number.isSafeInteger(ajuste)||!ajuste||anterior?.politica!=='mic_v1'||anterior.destino!==mesRef||anterior.diferenca!==ajuste||anterior.fatura!==compensacao.fatura||compensacao.cpf!==String(c.cpf_inquilino||'').replace(/\D/g,'')||sc[compensacao.origem]!=='recebida'||sr[compensacao.origem]!=='recebida'||vinculo||lMes.transporte_recebido||lMes.reemissao)return res.status(409).json({error:'Compensação pendente de conferência.'});
+            const rs=await filaRequest('/mic_boletos_cond?contrato=eq.'+idReg+'&mes=eq.'+compensacao.origem,'GET');
+            if(rs.length!==1||rs[0].estado!=='pago'||rs[0].fatura!==compensacao.fatura)return res.status(409).json({error:'Boleto anterior ainda não confirmado.'});
+        }
         let repassaCond = c.regra_condominio !== 'N'; 
         let repassaSeguro = c.regra_seguro !== 'N';
 
         let valCondominioPix = boleto ? boleto.total/100 : repassaCond ? 0 : (vCondProp + vCondMes);
         let valSeguroMIC = repassaSeguro ? 0 : vSeguro;
         
-        let totalReceitas = Math.round((vAlugProp + vAlugMes + vCondProp + vCondMes + vIptu + vBombeiro + vSeguro + vOutras - vDesconto) * 100) / 100;
+        let totalReceitas = Math.round((vAlugProp + vAlugMes + vCondProp + vCondMes + vIptu + vBombeiro + vSeguro + vOutras - vDesconto) * 100 + ajuste) / 100;
         
         let valProprietario = Math.round((totalReceitas - vTaxaAdm - valCondominioPix - valSeguroMIC) * 100) / 100;
-        let valMIC = Math.round((vTaxaAdm + valSeguroMIC) * 100) / 100;
+        const micBruto=Math.round((vTaxaAdm + valSeguroMIC) * 100);
+        let valMIC = (micBruto+ajuste-(vinculo?.diferenca??0))/100;
+        valProprietario=Math.round((totalReceitas-valCondominioPix-valMIC)*100)/100;
+        if(valMIC<0||valProprietario<0)return res.status(409).json({error:'Compensação excede o saldo da M&IC ou do proprietário.'});
 
         const revisado = Boolean(lMes.transporte_recebido || lMes.reemissao);
         if (boleto && (lMes.transporte_recebido || !Number.isSafeInteger(boleto.total) || boleto.total<=0 || !Number.isSafeInteger(boleto.extra) || boleto.extra<0 || boleto.extra>boleto.total ||
-            Math.round(vCondMes*100)!==boleto.total-boleto.extra || !reembolsoCondValido(c,mesRef,lMes,boleto) || valProprietario<0))
+            (vinculo ? !(vinculo.politica==='mic_v1'&&vinculo.mic_bruto===micBruto&&['outras_taxas','cond_mes'].includes(vinculo.fonte)&&vCondProp===0&&Math.round(pM(lMes[vinculo.fonte])*100)===vinculo.adiantado&&vinculo.adiantado>0&&vinculo.valor_fatura===Math.round(totalReceitas*100)+299&&vinculo.mic===Math.round(valMIC*100)&&vinculo.proprietario===Math.round(valProprietario*100)&&vinculo.diferenca===boleto.total-boleto.extra-vinculo.adiantado&&vinculo.fatura===JSON.parse(c.status_cobranca||'{}')[mesRef+'_fatura_id']&&!revisado) : Math.round(vCondMes*100)!==boleto.total-boleto.extra || !reembolsoCondValido(c,mesRef,lMes,boleto)) || valProprietario<0))
             return res.status(409).json({error:'Confira a composição do boleto e o saldo do proprietário.'});
         if (revisado) {
             const cent = valor => Math.round(pM(valor) * 100);

@@ -318,7 +318,7 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
     <input type="email" id="auth-email" placeholder="E-mail" style="margin-bottom:12px;">
     <input type="password" id="auth-pass" placeholder="Senha" style="margin-bottom:16px;">
     <button type="button" class="btn btn-gold" id="btn-login" style="width:100%; margin-bottom:8px;">Entrar no Sistema</button>
-    <button type="button" class="btn btn-dark" id="btn-register" style="width:100%;">Cadastrar</button>
+    <button type="button" class="btn btn-dark" id="btn-register" style="width:100%;">Cadastrar / vincular</button>
     <div id="auth-status" class="auth-msg"></div>
   </div>
 </div>
@@ -1130,7 +1130,7 @@ function listarCond(){
  return `<article class="cond-linha"><div><strong>${condHtml(c.endereco)}</strong><small>${condHtml(c.proprietario)}</small></div>
  <div><strong>${b?dinheiroCond(b.total):'—'}</strong><small>${b?'Vence em '+condHtml(b.vencimento.split('-').reverse().join('/')):'Sem lançamento'}</small></div>
  <div><strong style="color:${ok||nome==='Pago'?'#166534':'#993c17'}">${nome}</strong><small>${b?'Cota do proprietário '+dinheiroCond(b.extra):''}</small></div>
- <div>${!b?'<button class="btn btn-gold" onclick="editarCond('+i+')">Cadastrar</button>':recibo&&/^https:\/\/(?:[\w-]+\.)*asaas\.com\//i.test(recibo)?'<a target="_blank" rel="noopener" href="'+condHtml(recibo)+'">Ver comprovante</a>':nome==='Pago'?'Comprovante no Asaas':b.linha?'<span>Autorize na aba Repasse</span>':'<button class="btn btn-gold" '+(ok?'':'disabled')+' onclick="conferirCond('+i+')">Conferir boleto</button>'}</div></article>`;
+ <div>${!b?'<button class="btn btn-gold" onclick="editarCond('+i+')">Cadastrar / vincular</button>':recibo&&/^https:\/\/(?:[\w-]+\.)*asaas\.com\//i.test(recibo)?'<a target="_blank" rel="noopener" href="'+condHtml(recibo)+'">Ver comprovante</a>':nome==='Pago'?'Comprovante no Asaas':b.linha?'<span>Autorize na aba Repasse</span>':'<button class="btn btn-gold" '+(ok?'':'disabled')+' onclick="conferirCond('+i+')">Conferir boleto</button>'}</div></article>`;
  }).join('')||'<p>Nenhum condomínio por boleto nesta competência.</p>';
 }
 function painelCond(c,m,html){
@@ -1149,6 +1149,7 @@ async function apiBoleto(acao,id,mes,extra={}){
 async function confirmarRepasseBoleto(ids,mes,coletivo=false){
  const contratos=ids.map(id=>contratosDB.find(c=>String(c.id)===String(id)));
  if(contratos.some(c=>!c))return alert('Atualize a lista de imóveis.');
+ if(contratos.some(c=>c.cond_boleto&&!registroCond(c,mes)))return alert('Vincule o boleto do condomínio antes de autorizar o repasse.');
  const novos=contratos.filter(c=>registroCond(c,mes)?.linha);
  const antigos=contratos.filter(c=>registroCond(c,mes)&&!registroCond(c,mes).linha);
  const avisoAntigos=antigos.length?'\nHá boletos antigos a autorizar separadamente em Condomínios a Pagar.':'';
@@ -1205,7 +1206,8 @@ async function abrirPrestacaoBoleto(id,mes){
    if(!/^55\d{10,11}$/.test(numero))throw Error('Cadastre o telefone do proprietário.');
    const texto=[saudacaoWhatsApp()+' '+(c.proprietario||''),'*Prestação de contas • '+formatarMesAno(mes)+'*',c.endereco,
      'Aluguel da competência '+fmtMoeda(f(v.alugProp)+f(v.alugMes)),
-     ...[['IPTU',v.iptu],['Bombeiro',v.bombeiro],['Seguro',v.seguro],['Outras taxas',v.outras_taxas],['Desconto',v.desconto]].filter(([,x])=>f(x)>0).map(([label,x])=>label+' '+fmtMoeda(f(x))),
+     ...[['IPTU',v.iptu],['Bombeiro',v.bombeiro],['Seguro',v.seguro],['Outras taxas',b.pos_recebimento?.fonte==='outras_taxas'?0:v.outras_taxas],['Desconto',v.desconto]].filter(([,x])=>f(x)>0).map(([label,x])=>label+' '+fmtMoeda(f(x))),
+     ...(b.pos_recebimento?['Condomínio antecipado pelo inquilino '+dinheiroCond(b.pos_recebimento.adiantado),'Ajuste do condomínio ordinário assumido pela M&IC '+dinheiroCond(b.pos_recebimento.diferenca)]:[]),
      ...(Number(b.reembolso_prop)>0?['Reembolso de condomínio proporcional ao proprietário '+dinheiroCond(b.reembolso_prop)]:[]),
      'Condomínio pago '+dinheiroCond(Number(docs.total)),
      'Cota extra do proprietário '+dinheiroCond(b.extra),
@@ -1216,8 +1218,49 @@ async function abrirPrestacaoBoleto(id,mes){
       '<a class="btn btn-whatsapp" target="_blank" rel="noopener" href="https://wa.me/'+numero+'?text='+encodeURIComponent(texto)+'">Abrir WhatsApp com a prestação</a>');
  }catch(e){if(d.open)d.querySelector('#cond-aviso').textContent=e.message;}
 }
+function editarCondRecebido(i){
+ const c=contratosDB[i],m=mesCond(),l=registroDoMes(c,m),f=parseMoedaToFloat;
+ const fontes=[['cond_mes','Condomínio do mês'],['outras_taxas','Outras taxas']].filter(([k])=>f(l[k])>0&&(k!=='outras_taxas'||!f(l.cond_mes)));
+ if(!fontes.length)return alert('Não foi identificado um valor antecipado. Confira a cobrança original.');
+ const d=painelCond(c,m,`<p>Vincule o boleto à cobrança recebida. A fatura original não será alterada e nenhum pagamento será enviado nesta tela.</p>
+ <label>Origem do valor antecipado<select id="pos-fonte">${fontes.map(([k,n])=>'<option value="'+k+'">'+n+' — '+fmtMoeda(f(l[k]))+'</option>').join('')}</select></label>
+ <label><input type="checkbox" id="pos-fonte-ok"> Confirmo que o valor integral do lançamento selecionado corresponde ao condomínio antecipado.</label>
+ <label>Total do boleto (R$)<input id="pos-total" inputmode="numeric"></label>
+ <label>Cota extra do proprietário (R$)<input id="pos-extra" inputmode="numeric" value="0,00"></label>
+ <label>Vencimento<input id="pos-data" type="date"></label>
+ <label>PDF do boleto<input id="pos-pdf" type="file" accept="application/pdf"></label>
+ <label>Linha digitável<input id="pos-linha" inputmode="numeric"></label>
+ <button class="btn btn-gold" id="pos-preview">Conferir sem pagar</button><div id="pos-resumo"></div>`);
+ const get=id=>d.querySelector('#pos-'+id),aviso=()=>d.querySelector('#cond-aviso');
+ for(const k of ['total','extra'])get(k).oninput=()=>formatarMoedaInput(get(k));
+ get('pdf').onchange=async()=>{try{get('linha').value=await lerPdfCond(get('pdf').files[0]);aviso().textContent='Confira a linha extraída.'}catch(e){aviso().textContent=e.message}};
+ const valores=()=>({fonte:get('fonte').value,total:Math.round(f(get('total').value)*100),extra:Math.round(f(get('extra').value)*100),vencimento:get('data').value,linha:get('linha').value.replace(/\D/g,'')});
+ get('preview').onclick=async()=>{
+ const bot=get('preview');get('resumo').innerHTML='';aviso().textContent='';
+ if(!get('fonte-ok').checked)return aviso().textContent='Confirme a origem do valor antecipado.';
+ const obj=valores();if(mesCond()!==m)return aviso().textContent='Competência alterada.';bot.disabled=true;
+ try{
+ const r=await apiBoleto('simular_vinculo_recebido',c.id,m,obj);if(!d.open||mesCond()!==m)return;
+ const x=r.boleto.pos_recebimento;
+ get('resumo').innerHTML='<hr><p>Fatura original: '+dinheiroCond(x.valor_fatura)+'<br>Condomínio antecipado: '+dinheiroCond(x.adiantado)+'<br>Boleto integral: '+dinheiroCond(r.boleto.total)+'<br>Cota extra: '+dinheiroCond(r.boleto.extra)+'<br><strong>Repasse ao proprietário: '+dinheiroCond(x.proprietario)+'</strong><br>M&IC: '+dinheiroCond(x.mic)+'<br>Beneficiário: '+condHtml(r.benef.nome)+' — '+condHtml(r.benef.doc)+'<br>Vencimento: '+condHtml(r.boleto.vencimento)+'</p>'+
+ (x.diferenca!==0?'<p>Diferença do condomínio ordinário: '+dinheiroCond(Math.abs(x.diferenca))+' ('+(x.diferenca>0?'deduzida':'acrescida')+' na parcela da M&IC; repasse do proprietário preservado).</p><label><input type="checkbox" id="pos-diff"> Confirmo o ajuste temporário da M&IC e a compensação automática ao inquilino na próxima competência.</label>':'')+
+ '<button id="pos-confirm" class="btn btn-gold">Confirmar vínculo (não pagar)</button>';
+ get('confirm').onclick=async()=>{
+ const b=get('confirm');b.disabled=true;
+ try{
+ if(!d.open||mesCond()!==m||!get('fonte-ok').checked||JSON.stringify(valores())!==JSON.stringify(obj))throw Error('Dados alterados. Confira novamente.');
+ if(x.diferenca!==0&&!get('diff')?.checked)throw Error('Confirme a compensação antes de vincular.');
+ const v=await apiBoleto('vincular_recebido',c.id,m,{...obj,expira:r.expira,assinatura:r.assinatura,confirmar:true,confirmarDiferenca:!!get('diff')?.checked});
+ if(!v.vinculado)throw Error('Vínculo não confirmado.');
+ d.close();await carregarImoveis();await buscarCond();alert('Boleto vinculado. Confira os valores na aba Repasse. Nada foi pago.');
+ }catch(e){aviso().textContent=e.message;b.disabled=false}
+ };
+ }catch(e){aviso().textContent=e.message}finally{bot.disabled=false}
+ };
+}
 function editarCond(i){
  const c=contratosDB[i],m=mesCond(),b=registroCond(c,m),s=JSON.parse(c.status_cobranca||'{}'),v=getVariaveisMes(c,m);
+ if(c.cond_boleto&&s[m]==='recebida'&&!b)return editarCondRecebido(i);
  if(cobrancaBloqueadaMic(c,m))return alert('Cobrança já emitida ou em revisão. Os dados deste mês estão bloqueados.');
  if(registroDoMes(c,m).transporte_recebido)return alert('Confira o saldo transportado antes de configurar o boleto integral.');
  const reembolso=Math.round(parseMoedaToFloat(v.condProp)*100);
@@ -2392,7 +2435,7 @@ function valorNaCompetencia(c, mes, campo) {
       let desc_desconto = lMes.desc_desconto !== undefined ? lMes.desc_desconto : '';
       let vencPadrao = getQuintoDiaUtil(mesRef).iso;
       let vencimentoCustom = lMes.vencimento_custom || vencPadrao;
-      return { alugProp, condProp, alugMes, condMes, iptu, bombeiro, seguro, outras_taxas, desc_outras, desconto, desc_desconto, vencimentoCustom };
+      return { alugProp, condProp, alugMes, condMes, iptu, bombeiro, seguro, outras_taxas, desc_outras, desconto, desc_desconto, vencimentoCustom, compensacao:lMes.compensacao_cond?.valor/100||0, origemComp:lMes.compensacao_cond?.origem||'' };
   }
 
   async function updateLancamentoMensal(index, field, value) {
@@ -2522,7 +2565,7 @@ function valorNaCompetencia(c, mes, campo) {
       let out = parseMoedaToFloat(v.outras_taxas);
       let desc = parseMoedaToFloat(v.desconto);
 
-      const totalCalculado = pAlug + pCond + mAlug + mCond + iptu + bomb + seg + out - desc;
+      const totalCalculado = pAlug + pCond + mAlug + mCond + iptu + bomb + seg + out - desc + v.compensacao;
 
       let styleOutras = out > 0 ? 'block' : 'none';
       let styleDesconto = desc > 0 ? 'block' : 'none';
@@ -2533,7 +2576,7 @@ function valorNaCompetencia(c, mes, campo) {
           <td class="fit"><input type="text" value="${v.alugProp}" onchange="updateLancamentoMensal(${i}, 'aluguel_prop', this.value)" onkeyup="formatarMoedaInput(this)" class="input-calc"></td>
           <td class="fit"><input type="text" value="${v.condProp}" ${registroCond(c,mesRef)?"disabled":""} onchange="updateLancamentoMensal(${i}, 'cond_prop', this.value)" onkeyup="formatarMoedaInput(this)" class="input-calc"></td>
           <td class="fit"><input type="text" value="${v.alugMes}" onchange="updateLancamentoMensal(${i}, 'aluguel_mes', this.value)" onkeyup="formatarMoedaInput(this)" class="input-calc"></td>
-          ${c.cond_boleto||registroCond(c,mesRef)?`<td class="fit"><button class="btn btn-gold" style="font-size:12px" onclick="editarCond(${i})">${registroCond(c,mesRef)?'Editar boleto':'Lançar boleto'}</button><small style="display:block">${registroCond(c,mesRef)?'Total '+dinheiroCond(registroCond(c,mesRef).total)+'<br>Cota extra '+dinheiroCond(registroCond(c,mesRef).extra)+'<br>Inquilino '+fmtMoeda(mCond):'Total e cota extra'}</small></td>`:`<td class="fit"><input type="text" value="${v.condMes}" onchange="updateLancamentoMensal(${i}, 'cond_mes', this.value)" onkeyup="formatarMoedaInput(this)" class="input-calc"></td>`}
+          ${c.cond_boleto||registroCond(c,mesRef)?`<td class="fit"><button class="btn btn-gold" style="font-size:12px" onclick="editarCond(${i})">${registroCond(c,mesRef)?'Editar boleto':'Lançar boleto'}</button><small style="display:block">${registroCond(c,mesRef)?'Total '+dinheiroCond(registroCond(c,mesRef).total)+'<br>Cota extra '+dinheiroCond(registroCond(c,mesRef).extra)+'<br>Inquilino '+(registroCond(c,mesRef).pos_recebimento?dinheiroCond(registroCond(c,mesRef).pos_recebimento.adiantado):fmtMoeda(mCond)):'Total e cota extra'}</small></td>`:`<td class="fit"><input type="text" value="${v.condMes}" onchange="updateLancamentoMensal(${i}, 'cond_mes', this.value)" onkeyup="formatarMoedaInput(this)" class="input-calc"></td>`}
           <td class="fit"><input type="text" value="${v.iptu}" onchange="updateLancamentoMensal(${i}, 'iptu', this.value)" onkeyup="formatarMoedaInput(this)" class="input-calc"></td>
           <td class="fit"><input type="text" value="${v.bombeiro}" onchange="updateLancamentoMensal(${i}, 'bombeiro', this.value)" onkeyup="formatarMoedaInput(this)" class="input-calc"></td>
           <td class="fit"><input type="text" value="${v.seguro}" onchange="updateLancamentoMensal(${i}, 'seguro', this.value)" onkeyup="formatarMoedaInput(this)" class="input-calc"></td>
@@ -2545,7 +2588,7 @@ function valorNaCompetencia(c, mes, campo) {
             <input type="text" value="${v.desconto}" onchange="updateLancamentoMensal(${i}, 'desconto', this.value)" onkeyup="formatarMoedaInput(this); this.nextElementSibling.style.display = (parseMoedaToFloat(this.value) > 0 ? 'block' : 'none');" class="input-calc">
             <textarea class="input-desc" style="display:${styleDesconto};" placeholder="Motivo (ex: Desconto 1/3)" onchange="updateLancamentoMensal(${i}, 'desc_desconto', this.value)">${v.desc_desconto || ''}</textarea>
           </td>
-          <td class="fit" id="total-linha-${i}" style="background-color:#f8fafc; text-align:center; vertical-align: middle;"><strong style="color:var(--danger); font-size:0.95rem;">${fmtMoeda(totalCalculado)}</strong></td></tr>`;
+          <td class="fit" id="total-linha-${i}" style="background-color:#f8fafc; text-align:center; vertical-align: middle;"><strong style="color:var(--danger); font-size:0.95rem;">${fmtMoeda(totalCalculado)}</strong>${v.compensacao?'<small style="display:block">Compensação '+formatarMesAno(v.origemComp)+': '+fmtMoeda(v.compensacao)+'</small>':''}</td></tr>`;
     });
   }
 
@@ -2636,7 +2679,7 @@ function valorNaCompetencia(c, mes, campo) {
                   emailInquilino: c.email_inquilino, 
                   valor: valorTotal, boletoCond: registroCond(c,mesRef)||null, 
                   vencimento: dataVenc, 
-                  descricao: [`Aluguel M&IC - ${mesRef} - ${c.endereco}`,vMes.desc_outras].filter(Boolean).join('\n'), 
+                  descricao: [`Aluguel M&IC - ${mesRef} - ${c.endereco}`,vMes.desc_outras,vMes.compensacao?'Compensação condomínio '+vMes.origemComp+': '+fmtMoeda(vMes.compensacao):''].filter(Boolean).join('\n'), 
                   externalReference: `${c.id || c._tempId}||${mesRef}`,
                   linhasRecibo, reciboBase64: imagemBase64, historicoReajuste: c.historico_reajuste ?? null
               })
@@ -3176,7 +3219,7 @@ function valorNaCompetencia(c, mes, campo) {
       let out = parseMoedaToFloat(v.outras_taxas);
       let desc = parseMoedaToFloat(v.desconto);
 
-      const baseTotal = pAlug + pCond + mAlug + mCond + iptu + bomb + seg + out - desc;
+      const baseTotal = pAlug + pCond + mAlug + mCond + iptu + bomb + seg + out - desc + v.compensacao;
       const totalComTarifa = baseTotal + vTarifaBancaria;
 
       let texto = `*COBRANÇA DE ALUGUEL*\n\nPrezado(a) ${c.inquilino}, \nSegue a locação de *${formatarMesAno(mesRef)}* (Venc: ${vencimento.formatada}):\n\n`;
@@ -3199,6 +3242,7 @@ function valorNaCompetencia(c, mes, campo) {
       texto += `🔹 Tarifa Bancária: ${fmtMoeda(vTarifaBancaria)}\n`;
       linhasCard += `<div class="comp-line" style="color:#64748b; font-size:0.75rem;"><span>Tarifa Bancária</span> <span>${fmtMoeda(vTarifaBancaria)}</span></div>`;
 
+      if(v.compensacao){const label="Compensação condomínio "+formatarMesAno(v.origemComp);linhasCard+='<div class="comp-line"><span>'+label+'</span> <span>'+fmtMoeda(v.compensacao)+'</span></div>';texto+=label+": "+fmtMoeda(v.compensacao)+"\n";}
       texto += `\nTOTAL A PAGAR: ${fmtMoeda(totalComTarifa)}`;
       texto += avisoConsumoWhatsApp(c);
 
@@ -3389,12 +3433,14 @@ function valorNaCompetencia(c, mes, campo) {
       const boletoMes=registroCond(c,mesRef); let repassaCond = !boletoMes && c.regra_condominio !== 'N'; 
       let repassaSeguro = c.regra_seguro !== 'N';
 
-      let totalReceitas = pAlug + pCond + mAlug + mCond + iptu + bomb + seg + out - desc;
+      let totalReceitas = pAlug + pCond + mAlug + mCond + iptu + bomb + seg + out - desc + v.compensacao;
       
       let valCondominioPix = boletoMes?boletoMes.total/100:repassaCond ? 0 : (pCond + mCond);
       let valSeguroMIC = repassaSeguro ? 0 : seg;
       let valProprietario = totalReceitas - vTaxaAdm - valCondominioPix - valSeguroMIC;
-      let valMIC = vTaxaAdm + valSeguroMIC;
+      const micBruto=vTaxaAdm+valSeguroMIC;
+      let valMIC = micBruto+v.compensacao-(boletoMes?.pos_recebimento?.diferenca||0)/100;
+      valProprietario += micBruto-valMIC;
          const dividido=rateioDaCobranca(c,mesRef,totalReceitas);
          if(dividido) [valProprietario,valMIC,valCondominioPix]=dividido; 
 
@@ -3474,7 +3520,7 @@ function valorNaCompetencia(c, mes, campo) {
       }
 
       if(podeRetomar)acaoHtml+='<button class="btn btn-gold" onclick="realizarTransferencias(\''+idReg+'\')">Autorizar só o boleto</button>';
-      let breakdownProp = boletoMes && boletoMes.extra ? '↳ (−) Cota extra: '+dinheiroCond(boletoMes.extra)+'<br>' : '';
+      let breakdownProp = boletoMes && boletoMes.extra && !boletoMes.pos_recebimento ? '↳ (-) Cota extra: '+dinheiroCond(boletoMes.extra)+'<br>' : '';
       if (pAlug > 0) breakdownProp += `&nbsp;&nbsp;&nbsp;↳ Alug. Prop.: ${fmtMoeda(pAlug)}<br>`;
       if (pCond > 0 && (repassaCond||boletoMes?.reembolso_prop===Math.round(pCond*100))) breakdownProp += `&nbsp;&nbsp;&nbsp;↳ Cond. Prop.${boletoMes?' (reembolso)':''}: ${fmtMoeda(pCond)}<br>`;
       if (mAlug > 0) breakdownProp += `&nbsp;&nbsp;&nbsp;↳ Aluguel: ${fmtMoeda(mAlug)}<br>`;
@@ -3482,7 +3528,8 @@ function valorNaCompetencia(c, mes, campo) {
       if (iptu > 0) breakdownProp += `&nbsp;&nbsp;&nbsp;↳ IPTU: ${fmtMoeda(iptu)}<br>`;
       if (bomb > 0) breakdownProp += `&nbsp;&nbsp;&nbsp;↳ Bombeiro: ${fmtMoeda(bomb)}<br>`;
       if (seg > 0 && repassaSeguro) breakdownProp += `&nbsp;&nbsp;&nbsp;↳ Seguro: ${fmtMoeda(seg)}<br>`;
-      if (out > 0) breakdownProp += `&nbsp;&nbsp;&nbsp;↳ Outras Taxas: ${fmtMoeda(out)}<br>`;
+      if(boletoMes?.pos_recebimento) breakdownProp += 'Antecipação de condomínio: '+dinheiroCond(boletoMes.pos_recebimento.adiantado)+'<br>(-) Boleto integral: '+dinheiroCond(boletoMes.total)+'<br>Ajuste assumido pela M&IC: '+dinheiroCond(boletoMes.pos_recebimento.diferenca)+'<br>';
+      if (out > 0 && boletoMes?.pos_recebimento?.fonte!=='outras_taxas') breakdownProp += `&nbsp;&nbsp;&nbsp;↳ Outras Taxas: ${fmtMoeda(out)}<br>`;
       if (desc > 0) breakdownProp += `&nbsp;&nbsp;&nbsp;↳ (-) Desconto: -${fmtMoeda(desc)}<br>`;
       breakdownProp += `&nbsp;&nbsp;&nbsp;↳ (-) Taxa Adm: -${fmtMoeda(vTaxaAdm)}<br>`;
 
@@ -3574,6 +3621,7 @@ function valorNaCompetencia(c, mes, campo) {
           item('Taxa de administração',-numero(valorNaCompetencia(c,mesRef,'taxa_adm_fixa')));
       } else if (tipo === 'mic') {
           item('Taxa de administração',numero(valorNaCompetencia(c,mesRef,'taxa_adm_fixa')));
+          item('Compensação condomínio',v.compensacao-(registroCond(c,mesRef)?.pos_recebimento?.diferenca||0)/100);
           if (c.regra_seguro === 'N') item('Seguro',numero(v.seguro));
       } else {
           item('Condomínio proporcional',numero(v.condProp)); item('Condomínio',numero(v.condMes));
@@ -3718,7 +3766,7 @@ function valorNaCompetencia(c, mes, campo) {
 
           const boletoMes=registroCond(c,mesRef); let repassaCond = !boletoMes && c.regra_condominio !== 'N'; 
           let repassaSeguro = c.regra_seguro !== 'N';
-          let baseTotal = pAlug + pCond + mAlug + mCond + iptu + bomb + seg + out - desc;
+          let baseTotal = pAlug + pCond + mAlug + mCond + iptu + bomb + seg + out - desc + v.compensacao;
           
           if(situacaoMes(c,mesRef)!=='transportada') totalArrecadado += (registroDoMes(c,mesRef).reemissao?.previa.novoTotalCentavos/100 || baseTotal+2.99); 
           
@@ -3726,7 +3774,9 @@ function valorNaCompetencia(c, mes, campo) {
           let valSeguroMIC = repassaSeguro ? 0 : seg;
           
           let valProprietario = baseTotal - vTaxaAdm - valCondominioPix - valSeguroMIC;
-          let valMIC = vTaxaAdm + valSeguroMIC;
+          const micBruto=vTaxaAdm+valSeguroMIC;
+      let valMIC = micBruto+v.compensacao-(boletoMes?.pos_recebimento?.diferenca||0)/100;
+      valProprietario += micBruto-valMIC;
          const dividido=rateioDaCobranca(c,mesRef,baseTotal);
          if(dividido) [valProprietario,valMIC,valCondominioPix]=dividido;
           
@@ -3734,7 +3784,7 @@ function valorNaCompetencia(c, mes, campo) {
           try {registroMIC=JSON.parse(c.status_repasse || '{}');} catch {}
           if (registroMIC[mesRef+'_mic_lote']) valMIC=registroMIC[mesRef+'_mic_centavos']/100;
           totalProp += valProprietario;
-          totalMIC += valMIC;
+          totalMIC += (boletoMes?.pos_recebimento||v.compensacao)?micBruto:valMIC;
           totalCond += valCondominioPix;
 
           let sC = {}; try { sC = JSON.parse(c.status_cobranca || '{}'); } catch(e){}
@@ -3754,7 +3804,7 @@ function valorNaCompetencia(c, mes, campo) {
 
 if(cobStatus==='recebida') badgeCob+=legendaData(horarios.get(c),'pagamento');
 if(cobStatus==='transportada'){
-    totalProp-=valProprietario;totalMIC-=valMIC;totalCond-=valCondominioPix;
+    totalProp-=valProprietario;totalMIC-=((boletoMes?.pos_recebimento||v.compensacao)?micBruto:valMIC);totalCond-=valCondominioPix;
     if(tbodyFluxo) {
         const tr=tbodyFluxo.insertRow();
         [c.endereco,c.inquilino,c.proprietario,'Saldo transportado','Repasse na competência de destino',''].forEach(t=>tr.insertCell().textContent=t||'');
@@ -3902,12 +3952,14 @@ let badgeRep = `
           let vTaxaAdm = parseMoedaToFloat(valorNaCompetencia(c,mesRef,'taxa_adm_fixa'));
 
           const boletoMes=registroCond(c,mesRef); let repassaCond = !boletoMes && c.regra_condominio !== 'N'; let repassaSeguro = c.regra_seguro !== 'N';
-          let baseTotal = pAlug + pCond + mAlug + mCond + iptu + bomb + seg + out - desc;
+          let baseTotal = pAlug + pCond + mAlug + mCond + iptu + bomb + seg + out - desc + v.compensacao;
           
           let valCondominioPix = boletoMes?boletoMes.total/100:repassaCond ? 0 : (pCond + mCond);
           let valSeguroMIC = repassaSeguro ? 0 : seg;
           let valProprietario = baseTotal - vTaxaAdm - valCondominioPix - valSeguroMIC;
-          let valMIC = vTaxaAdm + valSeguroMIC;
+          const micBruto=vTaxaAdm+valSeguroMIC;
+      let valMIC = micBruto+v.compensacao-(boletoMes?.pos_recebimento?.diferenca||0)/100;
+      valProprietario += micBruto-valMIC;
          const dividido=rateioDaCobranca(c,mesRef,baseTotal);
          if(dividido) [valProprietario,valMIC,valCondominioPix]=dividido;
 
