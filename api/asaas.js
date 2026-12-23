@@ -193,8 +193,19 @@ export default async function handler(req, res) {
         {
             const cent=v=>Math.round(100*(typeof v==='number'?v:/^(?:não|nao)?$/i.test(String(v??''))?0:Number(String(v).replace(/\./g,'').replace(',','.'))));
             const aluguel=lanc.aluguel_mes??((c.data_inicio&&mes<=c.data_inicio.slice(0,7))||(!/^(?:não|nao)?$/i.test(String(lanc.aluguel_prop??'')))?0:valorNaCompetencia(c,mes,'aluguel_base'));
-            const previsto=[aluguel,lanc.aluguel_prop,lanc.cond_prop,lanc.cond_mes,lanc.iptu,lanc.bombeiro,lanc.seguro,lanc.outras_taxas].reduce((n,v)=>n+cent(v),299)-cent(lanc.desconto);
-            const custos=cent(valorNaCompetencia(c,mes,'taxa_adm_fixa'))+(c.regra_seguro==='N'?cent(lanc.seguro):0);
+            const comp=lanc.compensacao_cond, ajuste=comp?.valor??0;
+            if(comp){
+                const origem=JSON.parse(c.lancamentos_mensais||'{}')[comp.origem]?.boleto_cond?.pos_recebimento;
+                const original=JSON.parse(c.status_cobranca||'{}'), rep=JSON.parse(c.status_repasse||'{}');
+                if(!Number.isSafeInteger(ajuste)||!ajuste||origem?.politica!=='mic_v1'||origem.destino!==mes||origem.diferenca!==ajuste||origem.fatura!==comp.fatura||comp.cpf!==String(c.cpf_inquilino||'').replace(/\D/g,'')||original[comp.origem]!=='recebida'||rep[comp.origem]!=='recebida'||lanc.transporte_recebido||lanc.reemissao)
+                    return res.status(409).json({error:'Compensação pendente de conferência, pagamento anterior ou titular divergente.'});
+                const r=await fetch(SUPABASE_URL+'/rest/v1/mic_boletos_cond?contrato=eq.'+id+'&mes=eq.'+comp.origem+'&select=estado,fatura',{headers});
+                const rows=r.ok?await r.json():[];
+                if(rows.length!==1||rows[0].estado!=='pago'||rows[0].fatura!==comp.fatura)return res.status(409).json({error:'Aguarde a confirmação do boleto de condomínio anterior antes de emitir a compensação.'});
+            }
+            const previsto=[aluguel,lanc.aluguel_prop,lanc.cond_prop,lanc.cond_mes,lanc.iptu,lanc.bombeiro,lanc.seguro,lanc.outras_taxas].reduce((n,v)=>n+cent(v),299)-cent(lanc.desconto)+ajuste;
+            const custos=cent(valorNaCompetencia(c,mes,'taxa_adm_fixa'))+(c.regra_seguro==='N'?cent(lanc.seguro):0)+ajuste;
+            if(comp&&(!Number.isSafeInteger(custos)||custos<0||previsto-299<(b?.total||0)+custos))return res.status(409).json({error:'Crédito excede a parcela da M&IC; confira manualmente sem descontar do proprietário.'});
             if(!lanc.reemissao && !lanc.transporte_recebido && (!Number.isSafeInteger(previsto)||cent(valor)!==previsto))
                 return res.status(409).json({error:'Valor da cobrança diverge dos lançamentos salvos. Atualize antes de gerar.'});
             if((c.cond_boleto||b)&&(!b||!/^\d{47}$/.test(b.linha||'')||Number(b.linha.slice(-10))!==b.total||!req.body.linhasRecibo?.length||!req.body.boletoCond||b.total!==req.body.boletoCond.total||b.extra!==req.body.boletoCond.extra||b.vencimento!==req.body.boletoCond.vencimento||
