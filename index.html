@@ -430,6 +430,7 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
     <button class="tab-btn" onclick="setTab('resumo_cobranca', this)">💬 Cobrança</button>
     <button class="tab-btn" id="mic-tab-repasse" onclick="setTab('repasse', this)">💸 Repasse</button>
     <button class="tab-btn" onclick="setTab('resumo_gerencial', this)">📈 Gerencial</button>
+    <button class="tab-btn" onclick="setTab('whatsapp',this);waUIOpen()">WhatsApp</button>
   </div>
 
   <!-- ABA: RESUMO DO CONTRATO -->
@@ -638,6 +639,48 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
 <div id="cond-lista" aria-live="polite"></div></div></div>
 <dialog id="cond-modal"></dialog>
 <!-- ABA: GERENCIAL REFORMULADA -->
+  <div id="tab-whatsapp" class="tab-content">
+ <div class="card">
+  <h2>WhatsApp &mdash; M&amp;IC Mensagens</h2>
+  <p id="wa-mode" role="status">Disparos desativados at&eacute; verifica&ccedil;&atilde;o.</p>
+  <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:end">
+   <label style="flex:1;min-width:220px">Contrato<select id="wa-contract"></select></label>
+   <label>Compet&ecirc;ncia<input id="wa-month" type="month"></label>
+   <label>Tipo de mensagem<select id="wa-type">
+    <option value="cobranca">Cobran&ccedil;a detalhada</option><option value="link">Link de pagamento</option><option value="vencimento">Aviso de vencimento</option><option value="atraso">Aviso de atraso</option><option value="confirmacao">Confirma&ccedil;&atilde;o de pagamento</option><option value="repasse">Confirma&ccedil;&atilde;o de repasse</option>
+   </select></label>
+   <button type="button" id="wa-preview-btn" class="btn btn-gold">Conferir mensagem</button>
+  </div>
+  <p id="wa-feedback" role="status" aria-live="polite"></p>
+  <div id="wa-preview" hidden style="background:#f5f7f9;padding:16px;border-radius:8px;margin:12px 0">
+   <strong id="wa-recipient"></strong><p id="wa-message" style="white-space:pre-wrap"></p>
+   <p id="wa-eligibility"></p>
+   <button type="button" id="wa-send" class="btn btn-whatsapp" disabled>Enviar mensagem oficial</button>
+  </div>
+ </div>
+ <div class="card">
+  <h3>Consentimento e notifica&ccedil;&otilde;es</h3>
+  <label>Destinat&aacute;rio <select id="wa-role"><option value="inquilino">Inquilino</option><option value="proprietario">Propriet&aacute;rio</option></select></label>
+  <p id="wa-contact"></p>
+  <label><input id="wa-consent" type="checkbox" style="width:auto"> Consentimento documentado para receber mensagens de loca&ccedil;&atilde;o</label>
+  <label>Refer&ecirc;ncia da evid&ecirc;ncia (data, local do registro)<input id="wa-evidence" maxlength="300" type="text"></label>
+  <div id="wa-auto-fields" style="display:flex;gap:16px;flex-wrap:wrap;padding:12px 0">
+   <label><input type="checkbox" id="wa-antes" style="width:auto"> Antes do vencimento</label>
+   <label>Dias antes <input type="number" id="wa-diasAntes" min="1" max="10" value="3"></label>
+   <label><input type="checkbox" id="wa-dia" style="width:auto"> No vencimento</label>
+   <label><input type="checkbox" id="wa-atraso" style="width:auto"> Em atraso</label>
+   <label>Dias depois <input type="number" id="wa-diasAtraso" min="1" max="15" value="1"></label>
+   <label><input type="checkbox" id="wa-confirmacao" style="width:auto"> Ap&oacute;s baixa confirmada</label>
+   <label>Hor&aacute;rio RJ <input type="time" id="wa-hora" step="3600" value="09:00"></label>
+  </div>
+  <button type="button" class="btn btn-gold" id="wa-save" disabled>Salvar prefer&ecirc;ncias</button>
+ </div>
+ <div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center"><h3>Hist&oacute;rico do contrato</h3><button type="button" class="btn btn-dark" id="wa-refresh">Atualizar hist&oacute;rico</button></div>
+  <div style="overflow:auto"><table style="width:100%"><thead><tr><th>Data e hora (RJ)</th><th>Compet&ecirc;ncia</th><th>Destinat&aacute;rio</th><th>Tipo</th><th>Origem</th><th>Status</th><th>Custo estimado</th></tr></thead><tbody id="wa-history"></tbody></table></div>
+ </div>
+</div>
+
   <div id="tab-resumo_gerencial" class="tab-content"><p id="cond-metrica" style="padding:12px;color:#185744;font-weight:bold" aria-live="polite"></p>
       <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 16px;">
           <div class="gerencial-metric" style="padding: 16px;">
@@ -4101,5 +4144,64 @@ let badgeRep = `
 })();
 
 </script>
+<script>
+(() => {
+ const $=id=>document.getElementById('wa-'+id);
+ let latest=0, draft=null, configLoaded=false;
+ const types={cobranca:'Cobrança detalhada',link:'Link de pagamento',vencimento:'Aviso de vencimento',atraso:'Aviso de atraso',confirmacao:'Confirmação de pagamento',repasse:'Confirmação de repasse'};
+ const feedback=s=>$('feedback').textContent=s;
+ const selection=()=>({contrato:$('contract').value,mes:$('month').value,tipo:$('type').value,papel:$('role').value});
+ function invalidate(){latest++;draft=null;$('preview').hidden=true;$('send').disabled=true;}
+ async function api(operacao,extra={}){
+  const token=getLocalSession()?.access_token;if(!token)throw Error('Sessão necessária.');
+  const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify({acao:'mic_whatsapp',operacao,...selection(),...extra})});
+  const x=await r.json();if(!r.ok)throw Error(x.error||'Módulo indisponível.');return x;
+ }
+ function cell(tr,v){const td=document.createElement('td');td.textContent=v??'—';tr.append(td)}
+ async function history(){
+  const stamp=latest,contract=$('contract').value;
+  $('history').replaceChildren();
+  if(!contract)return;
+  try{const x=await api('historico');if(stamp!==latest||contract!==$('contract').value)return;
+   if(!x.rows.length){const tr=document.createElement('tr');const td=document.createElement('td');td.colSpan=7;td.textContent='Nenhuma mensagem registrada.';tr.append(td);$('history').append(tr);}
+   for(const r of x.rows){const tr=document.createElement('tr');cell(tr,new Date(r.criado).toLocaleString('pt-BR',{timeZone:'America/Sao_Paulo'}));cell(tr,r.competencia);cell(tr,r.nome+' / '+r.telefone);cell(tr,types[r.tipo]||r.tipo);cell(tr,r.origem);cell(tr,r.status+(r.erro?' — '+r.erro:''));cell(tr,r.custo_estimado==null?'Não disponível':Number(r.custo_estimado).toLocaleString('pt-BR',{style:'currency',currency:'BRL',minimumFractionDigits:4}));$('history').append(tr);}
+  }catch(e){if(stamp===latest)feedback(e.message);}
+ }
+ async function config(){
+  const stamp=latest;configLoaded=false;$('save').disabled=true;$('contact').textContent='';$('consent').checked=false;$('evidence').value='';
+  $('auto-fields').style.display=$('role').value==='inquilino'?'flex':'none';if(!$('contract').value)return;
+  try{const x=await api('config');if(stamp!==latest)return;
+   $('contact').textContent=x.nome+' / '+x.telefone;$('consent').checked=x.consentido;$('evidence').value=x.evidencia;
+   for(const k of ['antes','dia','atraso','confirmacao'])$(k).checked=x.config[k];
+   for(const k of ['diasAntes','diasAtraso','hora'])$(k).value=x.config[k];
+   configLoaded=true;$('save').disabled=false;
+  }catch(e){if(stamp===latest)feedback(e.message);}
+ }
+ window.waUIOpen=async()=>{
+  invalidate();feedback('');const sel=$('contract'),old=sel.value;sel.replaceChildren();
+  for(const c of contratosDB.filter(c=>c.id&&c.ativo!=='EXCLUIDO')){const option=document.createElement('option');option.value=c.id;option.textContent=c.inquilino+' — '+c.endereco;sel.append(option);}
+  if(Array.from(sel.options).some(o=>o.value===old))sel.value=old;
+  $('month').value=document.getElementById('filtro-mes').value;
+  $('mode').textContent='Verificando disponibilidade...';
+  const stamp=latest;
+  try{const x=await api('status');if(stamp!==latest)return;$('mode').textContent=(x.enabled?'Envio manual habilitado (somente modelos liberados).':'Envio real desativado. Apenas conferência e configuração.')+(x.automatic?' Automação habilitada.':' Automação desativada.');}catch(e){if(stamp===latest)$('mode').textContent='Módulo indisponível; nenhum envio será realizado.';}
+  await Promise.all([history(),config()]);
+ };
+ $('contract').onchange=()=>{invalidate();feedback('');void history();void config();};
+ $('role').onchange=()=>{invalidate();feedback('');void config();};
+ for(const k of ['month','type'])$(k).onchange=()=>invalidate();
+ $('refresh').onclick=()=>history();
+ $('preview-btn').onclick=async()=>{invalidate();const stamp=latest;feedback('Conferindo dados...');try{
+  const x=await api('prever');if(stamp!==latest)return;draft=x;$('preview').hidden=false;$('recipient').textContent=x.nome+' / '+x.to;$('message').textContent=x.message;
+  $('eligibility').textContent=(!x.consentido?'Consentimento não registrado. ':'')+(!x.ready?'Modelo ainda não liberado. ':'')+(!x.enabled?'Disparos reais desativados. ':'')+'Texto ilustrativo do modelo; a mensagem efetiva segue o template aprovado pela Meta.';
+  $('send').disabled=!(x.consentido&&x.ready&&x.enabled);feedback('');
+ }catch(e){if(stamp===latest)feedback(e.message);}};
+ $('send').onclick=async()=>{if(!draft||$('send').disabled)return;const d=draft;if(!confirm('Confirmar envio de mensagem para '+d.nome+'?'))return;$('send').disabled=true;draft=null;try{const x=await api('enviar',{confirmar:true,fingerprint:d.fingerprint});feedback(x.message);await history();}catch(e){feedback(e.message+' Consulte o histórico antes de repetir.');}};
+ $('save').onclick=async()=>{if(!configLoaded)return;const current=latest;$('save').disabled=true;invalidate();const cfg={};for(const k of ['antes','dia','atraso','confirmacao'])cfg[k]=$(k).checked;for(const k of ['diasAntes','diasAtraso'])cfg[k]=Number($(k).value);cfg.hora=$('hora').value;
+  try{await api('salvar_config',{consentido:$('consent').checked,evidencia:$('evidence').value,config:cfg});if(latest===current+1){feedback('Preferências salvas.');await config();}}catch(e){if(latest===current+1){feedback(e.message);$('save').disabled=false;}}
+ };
+})();
+</script>
+
 </body>
 </html>
