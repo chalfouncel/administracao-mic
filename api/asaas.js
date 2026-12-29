@@ -1,3 +1,52 @@
+// MIC taxas_v2 — política congelada por emissão e rateio em centavos.
+function micPoliticaTaxa(c,mes,novo=false) {
+    const st=JSON.parse(c.status_cobranca||'{}'), p=st[mes+'_taxas_v2'];
+    if(p!=null){
+        if(p.versao!==2||!Number.isSafeInteger(p.processamento)||p.processamento<299||p.processamento>99999999||typeof p.assinatura!=='boolean')throw Error('Política financeira da fatura inválida.');
+        return p;
+    }
+    if(!novo||c.taxas_v2_ativa!==true||st[mes+'_emissao']||st[mes+'_revisao']||st[mes+'_url']||st[mes+'_fatura_id']||st[mes]==='aguardando_asaas'||st[mes]==='recebida'||st[mes]==='transportada')return null;
+    const processamento=Math.round(Number(c.taxa_processamento_comunicacao)*100);
+    if(!Number.isSafeInteger(processamento)||processamento<299||processamento>99999999)throw Error('Taxa de processamento inválida.');
+    return {versao:2,processamento,assinatura:c.cobra_assinatura_digital===true};
+}
+function micTarifaLocatario(c,mes,novo=false){return micPoliticaTaxa(c,mes,novo)?0:299;}
+function micProcessamentoTransportado(l,prof=0){
+    if(prof>24)throw Error('Histórico de transporte excede o limite de conferência.');
+    const t=l?.transporte_recebido;if(!t)return 0;
+    const v=t.taxaProcessamentoV2??0;
+    if(!Number.isSafeInteger(v)||v<0||v>99999999)throw Error('Taxa histórica inválida.');
+    return v+micProcessamentoTransportado(t.composicaoOrigem,prof+1);
+}
+function micAssinaturaPrevista(c,mes,p,r){
+    if(!p?.assinatura)return 0;
+    const reservado=r.assinatura_digital_v2_mes;
+    if(reservado)return reservado===mes?10000:0;
+    if(Object.keys(r).some(k=>/^\d{4}-\d{2}$/.test(k)&&r[k]==='recebida'))return 0;
+    if(Object.keys(r).some(k=>/^\d{4}-\d{2}_prop$/.test(k)&&r[k]==='pago'))return 0;
+    return 10000;
+}
+function micRatearTaxas(prop,mic,cond,processamento,assinatura,custo){
+    const v=[prop,mic,cond,processamento,assinatura,custo];
+    if(v.some(x=>!Number.isSafeInteger(x)||x<0)||![0,10000].includes(assinatura))throw Error('Rateio de taxas inválido.');
+    const proprietario=prop-processamento-assinatura;
+    const imobiliaria=mic+processamento+assinatura-custo;
+    if(proprietario<0||imobiliaria<0)throw Error('Saldo insuficiente para as taxas; confira sem efetuar transferências.');
+    if(proprietario+imobiliaria+cond!==prop+mic+cond-custo)throw Error('Rateio não fecha.');
+    return {proprietario,imobiliaria,condominio:cond,processamento,assinatura,custo};
+}
+function micTaxasPainel(c,mes,prop,mic,cond){
+    const p=micPoliticaTaxa(c,mes,true);
+    if(!p)return {valores:[prop,mic,cond],processamento:0,assinatura:0,custo:0,estimativa:false};
+    const r=JSON.parse(c.status_repasse||'{}'), snap=r[mes+'_taxas_v2'];
+    if(snap)return {valores:[snap.proprietario,snap.imobiliaria,snap.condominio].map(x=>x/100),processamento:snap.processamento/100,assinatura:snap.assinatura/100,custo:snap.custo/100,estimativa:false};
+    const l=JSON.parse(c.lancamentos_mensais||'{}')[mes]||{};
+    const processamento=p.processamento+micProcessamentoTransportado(l),assinatura=micAssinaturaPrevista(c,mes,p,r);
+    // Antes da baixa financeira do worker, o custo efetivo ainda não foi confirmado.
+    return {valores:[prop-(processamento+assinatura)/100,mic+(processamento+assinatura)/100,cond],processamento:processamento/100,assinatura:assinatura/100,custo:null,estimativa:true};
+}
+
+
 function semEstornoAtivo(p) {
     return p?.refunds == null || (Array.isArray(p.refunds) && p.refunds.every(r=>r?.status==='CANCELLED'));
 }
@@ -131,7 +180,7 @@ export default async function handler(req, res) {
             return res.status(403).json({error:'Conclua a autenticação em duas etapas.'});
         const tabela = SUPABASE_URL+'/rest/v1/locacoes';
         const headers={apikey:SUPABASE_KEY,Authorization:'Bearer '+SUPABASE_KEY,'Content-Type':'application/json',Prefer:'return=representation'};
-        const leitura=await fetch(tabela+'?id=eq.'+id+'&select=id,user_email,status_cobranca,status_repasse,historico_reajuste,cond_boleto,lancamentos_mensais,taxa_adm_fixa,regra_seguro,aluguel_base,data_inicio,cpf_inquilino',{headers});
+        const leitura=await fetch(tabela+'?id=eq.'+id+'&select=id,user_email,status_cobranca,status_repasse,historico_reajuste,cond_boleto,lancamentos_mensais,taxa_adm_fixa,regra_seguro,aluguel_base,data_inicio,cpf_inquilino,taxa_processamento_comunicacao,cobra_assinatura_digital,taxas_v2_ativa',{headers});
         if (!leitura.ok) throw Error('Falha ao ler locação.');
         const [c]=await leitura.json();
         if (!c) return res.status(404).json({error:'Locação não encontrada.'});
@@ -190,6 +239,7 @@ export default async function handler(req, res) {
             req.body.historicoReajuste !== c.historico_reajuste)
             return res.status(409).json({error:'Os valores foram reajustados. Atualize a página antes de emitir.'});
         const lanc=JSON.parse(c.lancamentos_mensais||'{}')[mes]||{}, b=lanc.boleto_cond;
+        const politicaTaxas=micPoliticaTaxa(c,mes,true), tarifaLocatario=politicaTaxas?0:299; if(!politicaTaxas&&micProcessamentoTransportado(lanc))return res.status(409).json({error:"Saldo transportado possui taxa V2. Confira a política antes de emitir."});
         {
             const cent=v=>Math.round(100*(typeof v==='number'?v:/^(?:não|nao)?$/i.test(String(v??''))?0:Number(String(v).replace(/\./g,'').replace(',','.'))));
             const aluguel=lanc.aluguel_mes??((c.data_inicio&&mes<=c.data_inicio.slice(0,7))||(!/^(?:não|nao)?$/i.test(String(lanc.aluguel_prop??'')))?0:valorNaCompetencia(c,mes,'aluguel_base'));
@@ -203,15 +253,15 @@ export default async function handler(req, res) {
                 const rows=r.ok?await r.json():[];
                 if(rows.length!==1||rows[0].estado!=='pago'||rows[0].fatura!==comp.fatura)return res.status(409).json({error:'Aguarde a confirmação do boleto de condomínio anterior antes de emitir a compensação.'});
             }
-            const previsto=[aluguel,lanc.aluguel_prop,lanc.cond_prop,lanc.cond_mes,lanc.iptu,lanc.bombeiro,lanc.seguro,lanc.outras_taxas].reduce((n,v)=>n+cent(v),299)-cent(lanc.desconto)+ajuste;
+            const previsto=[aluguel,lanc.aluguel_prop,lanc.cond_prop,lanc.cond_mes,lanc.iptu,lanc.bombeiro,lanc.seguro,lanc.outras_taxas].reduce((n,v)=>n+cent(v),tarifaLocatario)-cent(lanc.desconto)+ajuste;
             const custos=cent(valorNaCompetencia(c,mes,'taxa_adm_fixa'))+(c.regra_seguro==='N'?cent(lanc.seguro):0)+ajuste;
-            if(comp&&(!Number.isSafeInteger(custos)||custos<0||previsto-299<(b?.total||0)+custos))return res.status(409).json({error:'Crédito excede a parcela da M&IC; confira manualmente sem descontar do proprietário.'});
+            if(comp&&(!Number.isSafeInteger(custos)||custos<0||previsto-tarifaLocatario<(b?.total||0)+custos))return res.status(409).json({error:'Crédito excede a parcela da M&IC; confira manualmente sem descontar do proprietário.'});
             if(!lanc.reemissao && !lanc.transporte_recebido && (!Number.isSafeInteger(previsto)||cent(valor)!==previsto))
                 return res.status(409).json({error:'Valor da cobrança diverge dos lançamentos salvos. Atualize antes de gerar.'});
             if((c.cond_boleto||b)&&(!b||!/^\d{47}$/.test(b.linha||'')||Number(b.linha.slice(-10))!==b.total||!req.body.linhasRecibo?.length||!req.body.boletoCond||b.total!==req.body.boletoCond.total||b.extra!==req.body.boletoCond.extra||b.vencimento!==req.body.boletoCond.vencimento||
                !Number.isSafeInteger(b.total)||!Number.isSafeInteger(b.extra)||b.total<=0||b.extra<0||b.extra>b.total||lanc.transporte_recebido||
                cent(lanc.cond_mes)!==b.total-b.extra||!reembolsoCondValido(c,mes,lanc,b)||(b.reembolso_prop??0)!==(req.body.boletoCond.reembolso_prop??0)||!Number.isFinite(valor)||
-               cent(valor)!==previsto||!Number.isSafeInteger(custos)||cent(valor)-299<b.total+custos))
+               cent(valor)!==previsto||!Number.isSafeInteger(custos)||cent(valor)-tarifaLocatario<b.total+custos))
               return res.status(409).json({error:'Confira o boleto, o aluguel disponível e a cota do proprietário antes de emitir.'});
         }
         if(typeof valor!=='number'||!Number.isFinite(valor)||valor<=0||!/^\d{4}-\d{2}-\d{2}$/.test(vencimento||'')||
@@ -225,6 +275,7 @@ export default async function handler(req, res) {
             q.set('lancamentos_mensais',c.lancamentos_mensais==null?'is.null':'eq.'+c.lancamentos_mensais);
             q.set('aluguel_base',c.aluguel_base==null?'is.null':'eq.'+c.aluguel_base);
             if(c.cpf_inquilino!=null)q.set('cpf_inquilino','eq.'+c.cpf_inquilino);
+            for(const k of ['taxas_v2_ativa','taxa_processamento_comunicacao','cobra_assinatura_digital'])if(c[k]!=null)q.set(k,'eq.'+c[k]);
             const novo=JSON.stringify(estado);
             const r=await fetch(tabela+'?'+q,{method:'PATCH',headers,body:JSON.stringify({status_cobranca:novo})});
             if (!r.ok || (await r.json()).length!==1) throw Error('Outra operação alterou a cobrança. Atualize o painel e confira.');
@@ -271,6 +322,7 @@ export default async function handler(req, res) {
 
         if (faturas.length === 1) {
             const fatura = faturas[0];
+            if(politicaTaxas&&!estado[mes+'_taxas_v2'])return res.status(409).json({error:'Fatura anterior sem política registrada. Confira antes de adotar a cobrança existente.'});
 
             if (!['PENDING', 'OVERDUE'].includes(fatura.status)) {
                 return res.status(409).json({
@@ -323,12 +375,14 @@ export default async function handler(req, res) {
         if (estado[mes] === 'aguardando_asaas' || estado[mes+'_url']) return res.status(409).json({error:'O painel já possui fatura. Confira no Asaas.'});
         const linhas = req.body.linhasRecibo;
         let resumo;
+        if(politicaTaxas&&(!Array.isArray(linhas)||!linhas.length||linhas.some(l=>!Array.isArray(l)||typeof l[1]!=='string'||!/^\s*-?\s*(?:R\$\s*)?\d+(?:\.\d{3})*,\d{2}\s*$/.test(l[1]))||linhas.reduce((n,l)=>n+Math.round(Number(l[1].replace(/[^\d,-]/g,'').replace(',','.'))*100),0)!==Math.round(valor*100)))return res.status(409).json({error:'Discriminação da fatura nova não confere com o valor total. Atualize a cobrança.'});
         if (linhas !== undefined) {
             if (!Array.isArray(linhas) || !linhas.length || linhas.length>30 ||
                 !linhas.every(l=>Array.isArray(l) && l.length===2 && l.every(v=>typeof v==='string' && v.length<=8000)))
                 return res.status(400).json({error:'Recibo inválido. Reabra a aba Cobrança.'});
             resumo={nome:nomeInquilino,valor,vencimento,linhas};
         }
+        if(politicaTaxas)estado[mes+'_taxas_v2']=politicaTaxas;
         estado[reserva]={inicio:new Date().toISOString(),valor,vencimento,cliente:asaasCustomerId,resumo:resumo||null};
         await gravar();
         const createPayment = await fetch('https://api.asaas.com/v3/payments', {

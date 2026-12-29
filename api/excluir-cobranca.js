@@ -1,3 +1,52 @@
+// MIC taxas_v2 — política congelada por emissão e rateio em centavos.
+function micPoliticaTaxa(c,mes,novo=false) {
+    const st=JSON.parse(c.status_cobranca||'{}'), p=st[mes+'_taxas_v2'];
+    if(p!=null){
+        if(p.versao!==2||!Number.isSafeInteger(p.processamento)||p.processamento<299||p.processamento>99999999||typeof p.assinatura!=='boolean')throw Error('Política financeira da fatura inválida.');
+        return p;
+    }
+    if(!novo||c.taxas_v2_ativa!==true||st[mes+'_emissao']||st[mes+'_revisao']||st[mes+'_url']||st[mes+'_fatura_id']||st[mes]==='aguardando_asaas'||st[mes]==='recebida'||st[mes]==='transportada')return null;
+    const processamento=Math.round(Number(c.taxa_processamento_comunicacao)*100);
+    if(!Number.isSafeInteger(processamento)||processamento<299||processamento>99999999)throw Error('Taxa de processamento inválida.');
+    return {versao:2,processamento,assinatura:c.cobra_assinatura_digital===true};
+}
+function micTarifaLocatario(c,mes,novo=false){return micPoliticaTaxa(c,mes,novo)?0:299;}
+function micProcessamentoTransportado(l,prof=0){
+    if(prof>24)throw Error('Histórico de transporte excede o limite de conferência.');
+    const t=l?.transporte_recebido;if(!t)return 0;
+    const v=t.taxaProcessamentoV2??0;
+    if(!Number.isSafeInteger(v)||v<0||v>99999999)throw Error('Taxa histórica inválida.');
+    return v+micProcessamentoTransportado(t.composicaoOrigem,prof+1);
+}
+function micAssinaturaPrevista(c,mes,p,r){
+    if(!p?.assinatura)return 0;
+    const reservado=r.assinatura_digital_v2_mes;
+    if(reservado)return reservado===mes?10000:0;
+    if(Object.keys(r).some(k=>/^\d{4}-\d{2}$/.test(k)&&r[k]==='recebida'))return 0;
+    if(Object.keys(r).some(k=>/^\d{4}-\d{2}_prop$/.test(k)&&r[k]==='pago'))return 0;
+    return 10000;
+}
+function micRatearTaxas(prop,mic,cond,processamento,assinatura,custo){
+    const v=[prop,mic,cond,processamento,assinatura,custo];
+    if(v.some(x=>!Number.isSafeInteger(x)||x<0)||![0,10000].includes(assinatura))throw Error('Rateio de taxas inválido.');
+    const proprietario=prop-processamento-assinatura;
+    const imobiliaria=mic+processamento+assinatura-custo;
+    if(proprietario<0||imobiliaria<0)throw Error('Saldo insuficiente para as taxas; confira sem efetuar transferências.');
+    if(proprietario+imobiliaria+cond!==prop+mic+cond-custo)throw Error('Rateio não fecha.');
+    return {proprietario,imobiliaria,condominio:cond,processamento,assinatura,custo};
+}
+function micTaxasPainel(c,mes,prop,mic,cond){
+    const p=micPoliticaTaxa(c,mes,true);
+    if(!p)return {valores:[prop,mic,cond],processamento:0,assinatura:0,custo:0,estimativa:false};
+    const r=JSON.parse(c.status_repasse||'{}'), snap=r[mes+'_taxas_v2'];
+    if(snap)return {valores:[snap.proprietario,snap.imobiliaria,snap.condominio].map(x=>x/100),processamento:snap.processamento/100,assinatura:snap.assinatura/100,custo:snap.custo/100,estimativa:false};
+    const l=JSON.parse(c.lancamentos_mensais||'{}')[mes]||{};
+    const processamento=p.processamento+micProcessamentoTransportado(l),assinatura=micAssinaturaPrevista(c,mes,p,r);
+    // Antes da baixa financeira do worker, o custo efetivo ainda não foi confirmado.
+    return {valores:[prop-(processamento+assinatura)/100,mic+(processamento+assinatura)/100,cond],processamento:processamento/100,assinatura:assinatura/100,custo:null,estimativa:true};
+}
+
+
 function registrosReajuste(c) {
     return String(c.historico_reajuste || '').split('\n').filter(linha => linha.startsWith('IGPM_V1 '))
         .map(linha => JSON.parse(linha.slice(8)));
@@ -162,7 +211,7 @@ export default async function handler(req, res) {
             }
 
             const valorFatura = fatura.value;
-            const tarifaCentavos = 299;
+            const tarifaCentavos = micTarifaLocatario(locacao,mes_ref);
 
             if (typeof valorFatura !== 'number' || !Number.isFinite(valorFatura)) {
                 return res.status(409).json({
@@ -290,11 +339,11 @@ async function chamar(url, options) {
     const texto = await r.text();
     return texto ? JSON.parse(texto) : null;
 }
-function calcular(p, mes, hoje, lanc) {
+function calcular(p, mes, hoje, lanc, tarifaCentavos=299) {
     const vencimento=p.dueDate;
     exigir(/^\d{4}-\d{2}-\d{2}$/.test(vencimento) && hoje>vencimento,'A fatura precisa estar vencida.');
     exigir(vencimento.slice(0,7)===mes,'Vencimento e competência divergentes. Confira a fatura.');
-    const totalCentavos=centavos(p.value), saldoCentavos=totalCentavos-299;
+    const totalCentavos=centavos(p.value), saldoCentavos=totalCentavos-tarifaCentavos;
     exigir(Number.isSafeInteger(saldoCentavos) && saldoCentavos>0,'Saldo da fatura inválido.');
     const recebido=lanc.transporte_recebido?.totalCentavos ?? 0;
     exigir(Number.isSafeInteger(recebido) && recebido>=0 && recebido<=saldoCentavos,'Saldo transportado divergente.');
@@ -309,19 +358,19 @@ function calcular(p, mes, hoje, lanc) {
     const jurosTransporteCentavos=transportar ? Math.round(saldoAtualizadoCentavos/100) : 0;
     const transporteCentavos=saldoAtualizadoCentavos+jurosTransporteCentavos;
     const etapa=transportar?'virada_do_mes':'primeiro_atraso';
-    const novoTotalCentavos=saldoAtualizadoCentavos+299;
+    const novoTotalCentavos=saldoAtualizadoCentavos+tarifaCentavos;
     const descricao=transportar ? [
         'Valor devido mês anterior = '+brl(saldoAtualizadoCentavos),
         'Juros sobre saldo devedor 1% = '+brl(jurosTransporteCentavos),
         'Valor total = '+brl(transporteCentavos)
     ].join('\n') : [
         'Saldo sem tarifa = '+brl(saldoCentavos),'Multa de 10% = '+brl(multaCentavos),
-        'Juros de 1% = '+brl(jurosCentavos),'Tarifa bancária = '+brl(299),
+        'Juros de 1% = '+brl(jurosCentavos),...(tarifaCentavos?['Tarifa bancária = '+brl(tarifaCentavos)]:[]),
         'Valor total = '+brl(novoTotalCentavos)
     ].join('\n');
     const valoresParaConfirmar={faturaId:p.id,vencimentoOriginal:vencimento,totalOriginalCentavos:totalCentavos,
         novoVencimento,novoTotalCentavos,etapa,destino,transporteCentavos};
-    return {faturaId:p.id,vencimento,totalCentavos,tarifaCentavos:299,saldoCentavos,etapa,multaCentavos,
+    return {faturaId:p.id,vencimento,totalCentavos,tarifaCentavos,saldoCentavos,etapa,multaCentavos,
         jurosCentavos,saldoAtualizadoCentavos,novoTotalCentavos,novoVencimento,destino,jurosTransporteCentavos,
         transporteCentavos,descricao,valoresParaConfirmar};
 }
@@ -363,7 +412,7 @@ async function revisarFatura(req,res,user) {
         let previa;
         if(acao!=='excluir'){
             const hoje=new Intl.DateTimeFormat('sv-SE',{timeZone:'America/Sao_Paulo'}).format(new Date());
-            previa=calcular(p,mes,hoje,registro);
+            previa=calcular(p,mes,hoje,registro,micTarifaLocatario(row,mes));
             if(acao==='preparar_revisao') return res.status(200).json(previa);
             exigir(Object.entries(previa.valoresParaConfirmar).every(([k,v])=>valoresParaConfirmar?.[k]===v),'A prévia mudou. Consulte novamente.');
             if(acao==='conferir_previa') return res.status(200).json({...previa,previaConferida:true});
@@ -411,7 +460,7 @@ async function revisarFatura(req,res,user) {
             destino.desc_outras=[destino.desc_outras,previa.descricao].filter(Boolean).join('\n');
             destino.transporte_recebido={origem:mes,faturaId:p.id,totalCentavos:previa.transporteCentavos,
                 previa,composicaoOrigem:registro,aluguelBase:valorNaCompetencia(row,mes,'aluguel_base'),taxaAdm:valorNaCompetencia(row,mes,'taxa_adm_fixa'),
-                regraCondominio:row.regra_condominio,regraSeguro:row.regra_seguro};
+                regraCondominio:row.regra_condominio,regraSeguro:row.regra_seguro,taxaProcessamentoV2:micPoliticaTaxa(row,mes)?.processamento??0};
             st[mes]='transportada';
         } else {
             const nova=await chamar(api,{method:'POST',headers:ah,body:JSON.stringify({customer:p.customer,billingType:'PIX',
@@ -426,6 +475,7 @@ async function revisarFatura(req,res,user) {
                     link_asaas:nova.invoiceUrl,data_vencimento:previa.novoVencimento,recibo_base64:recibo,
                     status_disparo_1:false,status_disparo_2:false,status_disparo_3:false})});
             st[mes]='aguardando_asaas'; st[mes+'_url']=nova.invoiceUrl; st[mes+'_fatura_id']=nova.id;
+            if(st[mes+'_taxas_v2'])st[mes+'_recibo']={nome:row.inquilino,valor:previa.novoTotalCentavos/100,vencimento:previa.novoVencimento,linhas:[['Saldo sem tarifa',brl(previa.saldoCentavos)],['Multa',brl(previa.multaCentavos)],['Juros',brl(previa.jurosCentavos)]],id:nova.id,link:nova.invoiceUrl};
             meses[mes]={...registro,vencimento_custom:previa.novoVencimento,reemissao:{id:nova.id,origem:p.id,previa}};
         }
         delete st[operacao];
