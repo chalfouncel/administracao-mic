@@ -1,3 +1,52 @@
+// MIC taxas_v2 — política congelada por emissão e rateio em centavos.
+function micPoliticaTaxa(c,mes,novo=false) {
+    const st=JSON.parse(c.status_cobranca||'{}'), p=st[mes+'_taxas_v2'];
+    if(p!=null){
+        if(p.versao!==2||!Number.isSafeInteger(p.processamento)||p.processamento<299||p.processamento>99999999||typeof p.assinatura!=='boolean')throw Error('Política financeira da fatura inválida.');
+        return p;
+    }
+    if(!novo||c.taxas_v2_ativa!==true||st[mes+'_emissao']||st[mes+'_revisao']||st[mes+'_url']||st[mes+'_fatura_id']||st[mes]==='aguardando_asaas'||st[mes]==='recebida'||st[mes]==='transportada')return null;
+    const processamento=Math.round(Number(c.taxa_processamento_comunicacao)*100);
+    if(!Number.isSafeInteger(processamento)||processamento<299||processamento>99999999)throw Error('Taxa de processamento inválida.');
+    return {versao:2,processamento,assinatura:c.cobra_assinatura_digital===true};
+}
+function micTarifaLocatario(c,mes,novo=false){return micPoliticaTaxa(c,mes,novo)?0:299;}
+function micProcessamentoTransportado(l,prof=0){
+    if(prof>24)throw Error('Histórico de transporte excede o limite de conferência.');
+    const t=l?.transporte_recebido;if(!t)return 0;
+    const v=t.taxaProcessamentoV2??0;
+    if(!Number.isSafeInteger(v)||v<0||v>99999999)throw Error('Taxa histórica inválida.');
+    return v+micProcessamentoTransportado(t.composicaoOrigem,prof+1);
+}
+function micAssinaturaPrevista(c,mes,p,r){
+    if(!p?.assinatura)return 0;
+    const reservado=r.assinatura_digital_v2_mes;
+    if(reservado)return reservado===mes?10000:0;
+    if(Object.keys(r).some(k=>/^\d{4}-\d{2}$/.test(k)&&r[k]==='recebida'))return 0;
+    if(Object.keys(r).some(k=>/^\d{4}-\d{2}_prop$/.test(k)&&r[k]==='pago'))return 0;
+    return 10000;
+}
+function micRatearTaxas(prop,mic,cond,processamento,assinatura,custo){
+    const v=[prop,mic,cond,processamento,assinatura,custo];
+    if(v.some(x=>!Number.isSafeInteger(x)||x<0)||![0,10000].includes(assinatura))throw Error('Rateio de taxas inválido.');
+    const proprietario=prop-processamento-assinatura;
+    const imobiliaria=mic+processamento+assinatura-custo;
+    if(proprietario<0||imobiliaria<0)throw Error('Saldo insuficiente para as taxas; confira sem efetuar transferências.');
+    if(proprietario+imobiliaria+cond!==prop+mic+cond-custo)throw Error('Rateio não fecha.');
+    return {proprietario,imobiliaria,condominio:cond,processamento,assinatura,custo};
+}
+function micTaxasPainel(c,mes,prop,mic,cond){
+    const p=micPoliticaTaxa(c,mes,true);
+    if(!p)return {valores:[prop,mic,cond],processamento:0,assinatura:0,custo:0,estimativa:false};
+    const r=JSON.parse(c.status_repasse||'{}'), snap=r[mes+'_taxas_v2'];
+    if(snap)return {valores:[snap.proprietario,snap.imobiliaria,snap.condominio].map(x=>x/100),processamento:snap.processamento/100,assinatura:snap.assinatura/100,custo:snap.custo/100,estimativa:false};
+    const l=JSON.parse(c.lancamentos_mensais||'{}')[mes]||{};
+    const processamento=p.processamento+micProcessamentoTransportado(l),assinatura=micAssinaturaPrevista(c,mes,p,r);
+    // Antes da baixa financeira do worker, o custo efetivo ainda não foi confirmado.
+    return {valores:[prop-(processamento+assinatura)/100,mic+(processamento+assinatura)/100,cond],processamento:processamento/100,assinatura:assinatura/100,custo:null,estimativa:true};
+}
+
+
 function semEstornoAtivo(p) {
     return p?.refunds == null || (Array.isArray(p.refunds) && p.refunds.every(r=>r?.status==='CANCELLED'));
 }
@@ -37,11 +86,11 @@ const assinar=(dados,secret)=>createHmac('sha256',secret).update(JSON.stringify(
 const linkRecibo=value=>{try{const url=new URL(value);return url.protocol==='https:' && /^(?:[\w-]+\.)*asaas\.com$/.test(url.hostname) && !url.username && !url.password ? url.href:null}catch{return null}};
 async function validarAluguel(s,mes,id,contrato,b,rev){
   const p=await banco('/payments/'+encodeURIComponent(id));
-  const rec=s[mes+'_recibo'];
+  const rec=s[mes+'_recibo'], tarifa=micTarifaLocatario({status_cobranca:JSON.stringify(s)},mes);
   const esperado=rev?.id===id ? rev.previa?.novoTotalCentavos : rec?.id===id ? cents(rec.valor) : b.pos_recebimento?.fatura===id ? b.pos_recebimento.valor_fatura : null;
-  validar(Number.isSafeInteger(esperado) && cents(p.value)===esperado && cents(p.netValue)>=esperado-299,'Valor do aluguel divergente, incompleto ou sem recibo da competência.');
+  validar(Number.isSafeInteger(esperado) && cents(p.value)===esperado && cents(p.netValue)>=(tarifa?esperado-tarifa:b.total),'Valor do aluguel divergente, incompleto ou sem recibo da competência.');
   validar(p.id===id && p.externalReference===contrato+'||'+mes && p.status==='RECEIVED' && !p.deleted && semEstornoAtivo(p) &&
-     cents(p.netValue)>=b.total && cents(p.value)-299>=b.total,'Aluguel ainda não recebido integralmente ou insuficiente. Pagamento bloqueado.');
+     cents(p.netValue)>=b.total && cents(p.value)-tarifa>=b.total,'Aluguel ainda não recebido integralmente ou insuficiente. Pagamento bloqueado.');
 }
 
 async function dadosBoleto(codigo,r){
@@ -89,17 +138,19 @@ async function vincularRecebido(c,contrato,mes,body,user,segredo){
    validar(Array.isArray(futuras.data)&&!futuras.hasMore&&futuras.data.every(f=>f.deleted||f.status==='REFUNDED'),'Já existe cobrança no Asaas na competência seguinte. Compensação bloqueada.');
  }
  const [p,list,benef,saldo,reserva]=await Promise.all([banco('/payments/'+encodeURIComponent(id)),banco('/payments?externalReference='+encodeURIComponent(contrato+'||'+mes)+'&limit=100'),dadosBoleto(linha,{total,vencimento}),banco('/finance/balance'),tabela('/rpc/mic_saldo_cond',{})]);
- const rec=s[mes+'_recibo'];
- validar(p.id===id&&p.externalReference===contrato+'||'+mes&&p.status==='RECEIVED'&&!p.deleted&&p.billingType!=='RECEIVED_IN_CASH'&&semEstornoAtivo(p)&&cents(p.value)===principal+299&&cents(p.netValue)>=principal&&(!rec||rec.id===id&&cents(rec.valor)===principal+299),'Fatura original, valor ou crédito divergente.');
+ const rec=s[mes+'_recibo'],tarifa=micTarifaLocatario(c,mes);
+ validar(p.id===id&&p.externalReference===contrato+'||'+mes&&p.status==='RECEIVED'&&!p.deleted&&p.billingType!=='RECEIVED_IN_CASH'&&semEstornoAtivo(p)&&cents(p.value)===principal+tarifa&&cents(p.netValue)>=(tarifa?principal:total)&&(!rec||rec.id===id&&cents(rec.valor)===principal+tarifa),'Fatura original, valor ou crédito divergente.');
  validar(Array.isArray(list.data)&&!list.hasMore&&list.data.filter(x=>!x.deleted&&['RECEIVED','CONFIRMED','RECEIVED_IN_CASH'].includes(x.status)).length===1&&list.data.some(x=>x.id===id&&x.status==='RECEIVED'),'Mais de uma fatura paga/confirmada ou consulta incompleta.');
- validar(Number.isSafeInteger(cents(saldo.balance))&&Number.isSafeInteger(Number(reserva))&&cents(saldo.balance)>=principal+Number(reserva),'Saldo disponível insuficiente considerando as demais reservas.');
+ validar(Number.isSafeInteger(cents(saldo.balance))&&Number.isSafeInteger(Number(reserva))&&cents(saldo.balance)>=(tarifa?principal:cents(p.netValue))+Number(reserva),'Saldo disponível insuficiente considerando as demais reservas.');
+ const politica=micPoliticaTaxa(c,mes);
+ const taxasPrevistas=politica?micRatearTaxas(prop,mic,total,politica.processamento+micProcessamentoTransportado(l),micAssinaturaPrevista(c,mes,politica,rp),cents(p.value)-cents(p.netValue)):null;
  const snap=Object.fromEntries(camposVinculo.map(k=>[k,c[k]]));
- const marcador={fatura:id,fonte,adiantado,valor_fatura:principal+299,mic,mic_bruto:micBruto,proprietario:prop,diferenca,politica:'mic_v1',...(diferenca!==0?{destino,cpf:digits(c.cpf_inquilino)}:{})};
+ const marcador={fatura:id,fonte,adiantado,valor_fatura:principal+tarifa,mic,mic_bruto:micBruto,proprietario:prop,diferenca,politica:'mic_v1',...(diferenca!==0?{destino,cpf:digits(c.cpf_inquilino)}:{})};
  const boleto={total,extra,vencimento,linha,pos_recebimento:marcador};
  const expira=body.acao==='simular_vinculo_recebido'?Date.now()+300000:body.expira;
- const resumo={contrato,mes,usuario:user.id,boleto,benef,expira,snapshot:hash(JSON.stringify(snap))};
+ const resumo={contrato,mes,usuario:user.id,boleto,benef,expira,snapshot:hash(JSON.stringify(snap)),taxasPrevistas};
  const assinatura=assinar(resumo,segredo);
- if(body.acao==='simular_vinculo_recebido')return {boleto,benef,expira,assinatura,principal};
+ if(body.acao==='simular_vinculo_recebido')return {boleto,benef,expira,assinatura,principal,taxasPrevistas};
  validar(body.confirmar===true&&Number.isSafeInteger(expira)&&expira>Date.now()&&body.assinatura===assinatura&&(marcador.diferenca===0||body.confirmarDiferenca===true),'Confirmação vencida, dados alterados ou diferença não autorizada.');
  return tabela('/rpc/mic_vincular_boleto_recebido',{p_contrato:contrato,p_mes:mes,p_usuario:user.id,p_email:user.email,p_esperado:snap,p_boleto:boleto,p_beneficiario:benef});
 }
@@ -129,7 +180,9 @@ async function comprovantes(c,r,b,id,mes){
  validar(!prop||(pix?.id===prop&&pix.status==='DONE'),'Repasse ao proprietário não confirmado.');
  const linkBoleto=linkRecibo(boleto.transactionReceiptUrl)||linkRecibo(r.comprovante), linkPix=linkRecibo(pix?.transactionReceiptUrl);
  validar(linkBoleto&&(!prop||linkPix),'Aguarde o Asaas disponibilizar os comprovantes.');
- return {boleto:linkBoleto,pix:linkPix,total:r.total,valorRepasse:pix?.value??0};
+ const taxas=status[mes+'_taxas_v2'];
+ if(taxas)validar(cents(pix?.value??0)===taxas.proprietario,'Comprovante do repasse diverge do rateio registrado.');
+ return {boleto:linkBoleto,pix:linkPix,total:r.total,valorRepasse:pix?.value??0,...(taxas?{taxas}: {})};
 }
 async function enviarAutorizado(r){
  const [c]=await tabela('/locacoes?id=eq.'+r.contrato+'&select=ativo,user_email,status_cobranca,status_repasse,lancamentos_mensais');
