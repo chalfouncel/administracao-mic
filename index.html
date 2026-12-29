@@ -449,6 +449,7 @@ body{background:#f5f5f1}header{background:#18201c;border-bottom:2px solid #b8954
 
       <div class="card" style="margin-bottom:0;">
         <div class="card-title" id="titulo-form-contrato">Dados do Novo Contrato</div>
+        <div id="aviso-revisao-pdf" role="status" hidden style="white-space:pre-line;background:#fff6df;color:#784800;border:1px solid #e6c777;padding:12px;border-radius:8px;margin:10px 0 16px;font-size:.86rem;line-height:1.5"></div>
         
         <div class="grid-2">
           <div><label>Proprietário (Locador)</label><input type="text" id="proprietario" oninput="sincronizarCampos()"></div>
@@ -1498,331 +1499,208 @@ function conferirCond(i){
     if (tit && tit.value.trim() === '') tit.value = prop;
   }
 
-  function decodeAddressOnly(text) {
-    if (!text) return "";
-    var s = text;
-    s = s.replace(/PraÁa/g, "Praça")
-         .replace(/praÁa/g, "praça")
-         .replace(/HÈlder/g, "Hélder")
-         .replace(/hÈlder/g, "hélder")
-         .replace(/c‚mara/g, "câmara")
-         .replace(/C‚mara/g, "Câmara")
-         .replace(/n∫/g, "nº")
-         .replace(/N∫/g, "Nº")
-         .replace(/n\s*∫/g, "nº")
-         .replace(/∫/g, "º")
-         .replace(/™/g, "ª")
-         .replace(/‚/g, "â")
-         .replace(/È/g, "é")
-         .replace(/Á(?=[a-z])/g, "ç");
-
-    try { s = s.normalize('NFC'); } catch(e) {}
-    return s.replace(/[\{\}]/g, '').replace(/\s+/g, ' ').trim();
-  }
-
-  function isValidPersonName(str) {
-    if (!str) return false;
-    var s = str.trim();
-    var sNorm = s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
-
-    var monthRegex = /\b(jan|fev|mar|abr|mai|jun|jul|ago|set|out|nov|dez|janeiro|fevereiro|março|marco|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro)\b/i;
-    if (monthRegex.test(sNorm) && /\d/.test(s)) return false;
-    if (/^\d{1,2}[\/\-\.]\d{1,2}[\/\-\.]\d{2,4}/.test(s)) return false;
-    if (/^\d{1,2}\s+[a-z]{3,9}\s+\d{2,4}/i.test(sNorm)) return false;
-
-    if (s.indexOf('@') !== -1) return false;
-    if (sNorm.indexOf("cpf") !== -1 || sNorm.indexOf("cnpj") !== -1 || sNorm.indexOf("rg") !== -1) return false;
-    if (sNorm.indexOf("hash") !== -1 || sNorm.indexOf("ip:") !== -1 || sNorm.indexOf("token") !== -1) return false;
-    if (sNorm.indexOf("assinou") !== -1 || sNorm.indexOf("autenticado") !== -1 || sNorm.indexOf("clicksign") !== -1) return false;
-    if (/^\d+$/.test(s.replace(/[\.\-\s\/]/g, ''))) return false;
-
-    if (!/[A-Za-zÀ-Úà-ú]{3,}/.test(s)) return false;
-    return true;
-  }
-
-  function cleanName(raw) {
-    if (!raw) return "";
-    var s = raw.trim();
-    s = s.replace(/^(?:Nome|Signat[aá]rio|Sr\.|Sra\.)\s*[:\-–]?\s*/i, '');
-    s = s.replace(/\s+CPF.*$/i, '');
-    s = s.replace(/\s+assinou.*$/i, '');
-    s = s.replace(/[\{\}]/g, '');
-    var parts = s.split(',');
-    return parts[0].trim();
-  }
-
-  function cleanSearch(text) {
-    if (!text) return "";
-    return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
-  }
-
-  function sanitizePdfSpaces(text) {
-    if (!text) return "";
-    let t = text.replace(/[\{\}]/g, '').replace(/\s+/g, " ").trim();
-    t = t.replace(/\b([A-Z])\s+([a-z]+)\b/g, "$1$2");
-    t = t.replace(/\b([a-zA-Z]{2,})\s+(la|lo|ra|ro|na|no|vy|ny|ly|cy|sy|ma|me|mi|mo|mu)\b/gi, function(match, p1, p2) {
-        const prep = ['de', 'da', 'do', 'das', 'dos'].includes(p1.toLowerCase());
-        if (prep) return match;
-        return p1 + p2; 
-    });
-    return t.trim();
-  }
-
-  function toIsoDate(d) {
-    var str = (d || '').replace(/[\{\}]/g, '').replace(/\s+/g, '');
-    var m = str.match(/(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{2,4})/);
-    if (m) {
-      var ano = m[3].length === 2 ? '20' + m[3] : m[3];
-      function pad(n) { return (n.length < 2 ? '0' : '') + n; }
-      return ano + '-' + pad(m[2]) + '-' + pad(m[1]);
+  // Leitura restrita ao contrato, nunca aos registros de autenticação anexos.
+  function interpretarContratoPDF(paginas) {
+    const dados = {}, avisos = [], conflitos = new Set();
+    const normal = s => String(s || '').normalize('NFC').replace(/\s+/g,' ').trim();
+    const semAcentos = s => normal(s).normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
+    const partes = [];
+    // Alguns PDFs do Word/Clicksign usam glifos Win-1252 interpretados como MacRoman.
+    // Detectar a página pelo padrão inequívoco antes de aplicar a conversão.
+    const mac=new TextDecoder('macintosh'),win=new TextDecoder('windows-1252');
+    const tabela=new Map(Array.from({length:128},(_,i)=>{const b=Uint8Array.of(i+128);return [mac.decode(b),win.decode(b)]}));
+    for (const pagina of paginas) {
+      const raw=String(pagina||'');
+      const decodificar=/P·gina\s+\d+\s+de|CL¡USULA|LOCA«√O/.test(raw);
+      const p = normal(decodificar?Array.from(raw,c=>tabela.get(c)||c).join(''):raw);
+      if (/^\s*(?:log do documento|relat[oó]rio de assinaturas|certificado de conclus[aã]o|eventos\s+a[cç][aã]o|a[cç][aã]o\s+detalhes do evento)\b/i.test(p) || (/^Status\s*:\s*Finalizado/i.test(p)&&/Chave do documento|Hash do documento/i.test(p))) break;
+      const log = p.search(/\bLog do documento\s+(?:Status|Assinaturas)\b/i);
+      if (log >= 0) { partes.push(p.slice(0,log)); break; }
+      partes.push(p);
     }
-    var iso = str.match(/\d{4}-\d{2}-\d{2}/);
-    if (iso) return iso[0];
-    return '';
-  }
-
-  function findTrueSignerAbove(lines, index) {
-    for (var j = index - 1; j >= Math.max(0, index - 8); j--) {
-      var candidate = lines[j].trim();
-      if (isValidPersonName(candidate)) return cleanName(candidate);
-    }
-    return "";
-  }
-
-  function extractAddressAfterSituado(text) {
-    if (!text) return "";
-    var normText = cleanSearch(text);
-    var indexSituado = normText.indexOf("situado");
-
-    if (indexSituado !== -1) {
-      var afterSituado = text.substring(indexSituado + 7).trim();
-      afterSituado = afterSituado.replace(/^(?:na|no|à|a|em|:)\s+/i, '').trim();
-      var addressCandidate = afterSituado.split(/[;\.\r\n]/)[0].trim();
-      addressCandidate = addressCandidate.replace(/(?:,?\s*destinado\s+exclusivamente|para\s+fins\s+residenciais|conforme).*/i, '').trim();
-      if (addressCandidate.length > 5) return addressCandidate;
-    }
-
-    var indexImovel = normText.indexOf("imovel:");
-    if (indexImovel !== -1) {
-      var afterImov = text.substring(indexImovel + 7).trim();
-      var addr = afterImov.split(/[;\.\r\n]/)[0].trim();
-      return addr.replace(/(?:destinado|para\s+fins).*/i, '').trim();
-    }
-    return "";
-  }
-
-  function flash(id, val) {
-    if (val !== null && val !== undefined) {
-      let cleanVal = String(val).replace(/[\{\}]/g, '').trim();
-
-      if (['proprietario', 'titularPix', 'inquilino'].includes(id)) {
-        cleanVal = cleanVal.normalize('NFC').replace(/\u00C1\u201Eo/g, 'ção');
+    const texto = partes.join(' ');
+    const marcador = /\[\s*\/?\s*MIC\s*_\s*DADOS\s*\]/gi;
+    const marcas = [...texto.matchAll(marcador)];
+    const corpo = marcas.length ? texto.slice(0,marcas[0].index) : texto;
+    const tags = {};
+    if (marcas.length === 2 && /\//.test(marcas[1][0])) {
+      const trecho = texto.slice(marcas[0].index + marcas[0][0].length,marcas[1].index);
+      // Aceita {Campo:} valor e {Campo: valor}, inclusive a abertura legada [/MIC_DADOS].
+      const re = /\{\s*([\p{L}\d_ ]+)\s*[:=]\s*([^}]*)\}\s*([^{}]*)(?=\{|$)/gu;
+      for (const m of trecho.matchAll(re)) {
+        const k = semAcentos(m[1]).replace(/\s+/g,'');
+        const v = normal(m[2] || m[3]);
+        if (Object.hasOwn(tags,k) && tags[k] !== v) { tags[k] = ''; avisos.push('Campo duplicado no bloco MIC_DADOS; confira o contrato.'); }
+        else tags[k] = v;
       }
-
-      if (cleanVal !== '') {
-        const el = document.getElementById(id);
-        if (el) { 
-          el.value = cleanVal; 
-          el.classList.add('field-ok'); 
-          el.addEventListener('input', function onEdit() { 
-            el.classList.remove('field-ok'); 
-            el.removeEventListener('input', onEdit); 
-          }); 
-        }
+    } else if (marcas.length) avisos.push('Bloco MIC_DADOS incompleto ou ambíguo; foi utilizado o texto contratual.');
+    const tag = (...keys) => keys.map(k=>tags[k]).find(Boolean)||'';
+    const nome = s => {
+      const v=normal(s);
+      return /^[\p{L}][\p{L}\p{M}.'’ -]{2,100}$/u.test(v) && v.split(/\s+/).length>=2 && !/\b(selfie|assinatura|autentica[cç][aã]o|clicksign|signat[aá]rio|locador|locat[aá]rio|corretor|documento|nome|cpf|cnpj)\b/i.test(v) ? v : '';
+    };
+    const cpf = s => {
+      const v=normal(s).replace(/[.\-\s]/g,'');
+      return /^\d{11}$/.test(v) && !/^(\d)\1{10}$/.test(v) ? v : '';
+    };
+    const tel = s => {
+      let v=normal(s).replace(/[() .+\-]/g,'');
+      if (/^55\d{10,11}$/.test(v)) v=v.slice(2);
+      return /^\d{10,11}$/.test(v)?v:'';
+    };
+    const email = s => /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(normal(s)) ? normal(s) : '';
+    const data = s => {
+      const v=normal(s), m=v.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+      const iso=m?m[3]+'-'+m[2].padStart(2,'0')+'-'+m[1].padStart(2,'0'):v;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return '';
+      const d=new Date(iso+'T00:00:00Z');
+      return Number.isFinite(+d)&&d.toISOString().slice(0,10)===iso?iso:'';
+    };
+    const dinheiro = s => {
+      const v=normal(s).replace(/^R\$\s*/i,'');
+      if (!/^(?:\d+|\d{1,3}(?:\.\d{3})+)(?:,\d{2})?$/.test(v)) return '';
+      const n=Number(v.replace(/\./g,'').replace(',','.'));
+      return Number.isFinite(n)&&n>=0&&n<=999999.99?n.toFixed(2):'';
+    };
+    const pega = (t,re) => t.match(re)?.[1]||'';
+    const escolhe = (id,rotulo,formal,meta,comparar=semAcentos) => {
+      if (formal && meta && comparar(formal)!==comparar(meta)) {
+        conflitos.add(id);
+        avisos.push(rotulo+': divergência entre o texto do contrato e MIC_DADOS. Foi usado o texto contratual; confira antes de salvar.');
       }
+      if (formal||meta) dados[id]=formal||meta;
+    };
+    // Não aceitar nomes de eventos ou palavras isoladas como identificação de uma parte.
+    const cabecalho=corpo.split(/\bCL[AÁ]USULA\s+PRIMEIRA\b/i)[0];
+    const locador=cabecalho.match(/\bLOCADOR(?:\s*\(\s*A\s*\)|A)?\s*:\s*([\s\S]*?)(?=\bLOCAT[AÁ]RIO(?:\s*\(\s*A\s*\)|A)?\s*:|\bIM[ÓO]VEL\s*:|$)/i)?.[1]||'';
+    const locatario=cabecalho.match(/\bLOCAT[AÁ]RIO(?:\s*\(\s*A\s*\)|A)?\s*:\s*([\s\S]*?)(?=\bIM[ÓO]VEL\s*:|\bAs partes\b|$)/i)?.[1]||'';
+    const nomeParte=t=>nome(pega(t,/^([^,;]+)[,;]/));
+    const telParte=t=>tel(pega(t,/\b(?:Tel(?:efone)?\.?|Celular)\s*:?\s*((?:\+?55\s*)?\(?\d{2}\)?\s*\d{4,5}[\s-]?\d{4})/i));
+    const cpfParte=t=>cpf(pega(t,/\bCPF\s*[:.]?\s*(\d{3}\.?\d{3}\.?\d{3}-?\d{2})(?!\d)/i));
+    escolhe('proprietario','Proprietário',nomeParte(locador),nome(tag('proprietario','locador')));
+    escolhe('inquilino','Inquilino',nomeParte(locatario),nome(tag('inquilino','locatario')));
+    escolhe('telProprietario','Telefone do proprietário',telParte(locador),tel(tag('telproprietario','telefoneproprietario')));
+    escolhe('telInquilino','Telefone do inquilino',telParte(locatario),tel(tag('telinquilino','telefoneinquilino')));
+    escolhe('cpfInquilino','CPF do inquilino',cpfParte(locatario),cpf(tag('cpfinquilino','cpf')));
+    escolhe('emailInquilino','E-mail do inquilino',email(pega(locatario,/([\w.+-]+@[\w.-]+\.[a-z]{2,})/i)),email(tag('emailinquilino','email')));
+    const imovel=pega(cabecalho,/\bIM[ÓO]VEL\s*:\s*(.*?)(?=\bAs partes\b|$)/i);
+    const endereco=normal(pega(imovel,/\bsituad[oa]\s+(?:na|no|em|a|à)\s+(.+)/i)||imovel).replace(/\.$/,'');
+    if (endereco && endereco.length<300) dados.endereco=endereco;
+    else if (tag('endereco','imovel')) dados.endereco=tag('endereco','imovel');
+    const periodo=corpo.match(/\bCL[AÁ]USULA\s+PRIMEIRA\b([\s\S]{0,1800}?)(?=\bPAR[AÁ]GRAFO\b|\bCL[AÁ]USULA\b|$)/i)?.[1]||'';
+    const datas=periodo.match(/\b\d{2}\/\d{2}\/\d{4}\b/g)||[];
+    const formalInicio=/\bin[ií]cio\b/i.test(periodo)?data(datas[0]):'';
+    const formalFim=/\b(?:at[eé](?=\s)|t[eé]rmino\b|data final\b|fim\b)/i.test(periodo)?data(datas[1]):'';
+    escolhe('dataInicio','Data de início',formalInicio,data(tag('datainicio','datainicial')));
+    escolhe('dataFim','Data final',formalFim,data(tag('datafim','datatermino')));
+    if (dados.dataInicio && dados.dataFim && dados.dataFim<dados.dataInicio) {
+      delete dados.dataFim; avisos.push('Data final anterior ao início. Corrija manualmente.');
     }
+    const montante='(\\d+(?:\\.\\d{3})*(?:,\\d{2})?)(?!\\d|[,.]\\d)';
+    const extraiValor=(re,t=corpo)=>dinheiro(pega(t,re));
+    const aluguel=extraiValor(new RegExp('\\baluguel\\s+mensal\\b[^.;]{0,180}?R\\$\\s*'+montante,'i'));
+    escolhe('aluguelBase','Aluguel',aluguel,dinheiro(tag('valoraluguel','aluguelbase')));
+    const adm=extraiValor(new RegExp('(?:servi[cç]os de gest[aã]o operacional[^.;]{0,220}?valor\\s+mensal\\s+de|taxa\\s+de\\s+administra[cç][aã]o(?:\\s+fixa)?[^.;]{0,80}?)\\s*R\\$\\s*'+montante,'i'));
+    escolhe('valorTaxaAdm','Administração',adm,dinheiro(tag('taxaadm','taxaadministracao','valortaxaadm')));
+    const cond=extraiValor(new RegExp('\\bcondom[ií]nio\\s+(?:mensal|m[eê]s)\\s*(?:contratado\\s*)?(?:no\\s+valor\\s+de|de|:)?\\s*R\\$\\s*'+montante,'i'));
+    escolhe('condominioBase','Condomínio',cond,dinheiro(tag('valorcondominio','condominiobase')));
+    const taxa=extraiValor(new RegExp('(?:tarifa\\s+da\\s+plataforma\\s+Asaas|taxa\\s+de\\s+processamento\\s+e\\s+comunica[cç][aã]o)[^.;]{0,220}?R\\$\\s*'+montante,'i'));
+    escolhe('valorTaxaComunicacao','Taxa de processamento',taxa,dinheiro(tag('taxaprocessamentocomunicacao','valortaxacomunicacao')));
+    if (dados.valorTaxaComunicacao && Number(dados.valorTaxaComunicacao)<2.99) {
+      delete dados.valorTaxaComunicacao; avisos.push('A tarifa contratual é inferior ao mínimo cadastral; confira antes de salvar.');
+    }
+    const titular=nome(tag('titularpix'));
+    if (titular) dados.titularPix=titular;
+    else if (dados.proprietario) dados.titularPix=dados.proprietario;
+    const chave=tag('pixproprietario','chavepix');
+    // Só preencher chave declarada para o proprietário. Conta bancária e chave de caução NÃO são repasse.
+    if (chave) {
+      const chaveNum=chave.replace(/[.\s()-]/g,'');
+      const valida=/^(?:\d{11}|\d{14}|\+55\d{10,11})$/.test(chaveNum)||!!email(chave)||/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(chave);
+      if (valida && !/\//.test(chave) && !/\b(?:banco|ag[eê]ncia|conta|CP)\b/i.test(chave)) {
+        const possivelCpf=cpfParte(locatario);
+        if (possivelCpf && chaveNum===possivelCpf) avisos.push('A chave indicada coincide com o CPF do inquilino. Repasse não preenchido.');
+        else dados.pixProprietario=email(chave)||(/^[0-9a-f]{8}-/i.test(chave)?chave:chaveNum);
+      } else avisos.push('O campo PIX contém dados bancários ou uma chave não reconhecida. Confirme PIX ou TED do proprietário manualmente.');
+    }
+    if (/\b(?:formaliza[cç][aã]o|assinatura)\s+(?:eletr[oô]nica|digital)\b/i.test(corpo) && /\bLOCADOR\s+pagar[aá]\s+o\s+valor\s+de\s+R\$\s*100(?:,00)?\b/i.test(corpo))
+      avisos.push('Há taxa de assinatura digital de R$ 100,00 no contrato. Marque a dedução somente se ainda não tiver sido paga.');
+    const necessarios={proprietario:'proprietário',inquilino:'inquilino',cpfInquilino:'CPF do inquilino',endereco:'endereço',dataInicio:'início',dataFim:'término',aluguelBase:'aluguel'};
+    const faltantes=Object.entries(necessarios).filter(([k])=>!dados[k]).map(([,v])=>v);
+    if (faltantes.length) avisos.push('Não identificados com segurança: '+faltantes.join(', ')+'. Preencha manualmente.');
+    if (!dados.condominioBase) avisos.push('Valor mensal do condomínio não identificado; informe apenas se constar no contrato ou lançamento.');
+    if (!dados.pixProprietario) avisos.push('Dados de repasse não confirmados pelo leitor; verifique o beneficiário antes de transferir.');
+    return {dados,avisos:[...new Set(avisos)],conflitos:[...conflitos]};
   }
 
-  function runMicDadosExtraction(textoInteiro) {
-    var blocoMatch = textoInteiro.match(/\[\s*M\s*I\s*C\s*_\s*D\s*A\s*D\s*O\s*S\s*\]([\s\S]*?)\[\s*\/\s*M\s*I\s*C\s*_\s*D\s*A\s*D\s*O\s*S\s*\]/i);
-    if (!blocoMatch) return false;
-
-    var bloco = blocoMatch[1];
-
-    function capturarCampo(nomeCampo) {
-      var regexInside = new RegExp('\\{\\s*' + nomeCampo + '\\s*[:=]\\s*([^}]+)\\}', 'i');
-      var matchInside = bloco.match(regexInside);
-      if (matchInside && matchInside[1]) {
-        return matchInside[1].replace(/[\{\}]/g, '').replace(/\s+/g, " ").trim();
-      }
-
-      var regex = new RegExp('(?:\\{\\s*)?' + nomeCampo + '(?:\\s*\\})?[:\\s-]*([^\\{\\n\\[\\]]+)', 'i');
-      var match = bloco.match(regex);
-      if (match && match[1]) {
-        return match[1].replace(/[\{\}]/g, '').replace(/\s+/g, " ").trim();
-      }
-      
-      return "";
-    }
-
-    var proprietario = capturarCampo("Proprietario") || capturarCampo("Locador");
-    var telProprietario = capturarCampo("TelProprietario") || capturarCampo("TelefoneProprietario");
-    var pixProprietario = capturarCampo("PixProprietario") || capturarCampo("ChavePix");
-    var titularPix = capturarCampo("TitularPix");
-    
-    var inquilino = capturarCampo("Inquilino") || capturarCampo("Locatario");
-    var cpfInquilino = capturarCampo("CpfInquilino") || capturarCampo("CPF");
-    var emailInquilino = capturarCampo("EmailInquilino") || capturarCampo("Email");
-    var telInquilino = capturarCampo("TelInquilino") || capturarCampo("TelefoneInquilino");
-    
-    var endereco = capturarCampo("Endereco") || capturarCampo("Imovel");
-    var dataInicio = capturarCampo("DataInicio") || capturarCampo("Data Inicial");
-    var dataFim = capturarCampo("DataFim") || capturarCampo("Data Fim") || capturarCampo("DataTermino") || capturarCampo("Data Termino");
-    var valorAluguel = capturarCampo("ValorAluguel") || capturarCampo("AluguelBase");
-
-    var aplicou = false;
-
-    if (proprietario) { flash('proprietario', sanitizePdfSpaces(proprietario)); aplicou = true; }
-    if (telProprietario) flash('telProprietario', telProprietario.replace(/\D/g, ''));
-    if (pixProprietario) flash('pixProprietario', pixProprietario.replace(/[\{\}]/g, '').replace(/\s/g, ''));
-    if (titularPix) flash('titularPix', sanitizePdfSpaces(titularPix));
-    else if (proprietario) flash('titularPix', sanitizePdfSpaces(proprietario));
-
-    if (inquilino) { flash('inquilino', sanitizePdfSpaces(inquilino)); aplicou = true; }
-    if (cpfInquilino) flash('cpfInquilino', cpfInquilino.replace(/\D/g, ''));
-    if (emailInquilino) flash('emailInquilino', emailInquilino.replace(/[\{\}]/g, '').replace(/\s/g, ''));
-    if (telInquilino) flash('telInquilino', telInquilino.replace(/\D/g, ''));
-
-    if (endereco) { flash('endereco', decodeAddressOnly(sanitizePdfSpaces(endereco))); aplicou = true; }
-    if (dataInicio) {
-      var isoIni = toIsoDate(dataInicio);
-      if (isoIni) { flash('dataInicio', isoIni); aplicou = true; }
-    }
-    if (dataFim) {
-      var isoFim = toIsoDate(dataFim);
-      if (isoFim) { flash('dataFim', isoFim); aplicou = true; }
-    }
-    if (valorAluguel) {
-      var vClean = valorAluguel.replace(/[\{\}]/g, '').replace(/R\$\s*/gi, '').replace(/\s/g, '');
-      var num = 0;
-      if (vClean.includes(',')) num = parseFloat(vClean.replace(/\./g, '').replace(',', '.')) || 0;
-      else num = parseFloat(vClean) || 0;
-      if (num > 0) flash('aluguelBase', formatadorStr(num));
-    }
-
-    return aplicou;
+  function mostrarRevisaoPDF(mensagem) {
+    const el=document.getElementById('aviso-revisao-pdf');
+    if (!el) return;
+    el.textContent=mensagem;
+    el.hidden=!mensagem;
   }
 
-  function runContractExtractionV16(allLines, page1Lines) {
-    var page1Text = page1Lines.join(" ");
-
-    var locadorEncontrado = "";
-    var mLoc1 = page1Text.match(/LOCADOR(?:A)?\s*\(?\s*A\s*\)?\s*[:\-–]?\s*([^,;\n]+)/i);
-    if (mLoc1 && isValidPersonName(mLoc1[1])) locadorEncontrado = cleanName(mLoc1[1]);
-    if (!locadorEncontrado) {
-      for (var i = 0; i < allLines.length; i++) {
-        if (cleanSearch(allLines[i]).indexOf("assinou como locador") !== -1) {
-          locadorEncontrado = findTrueSignerAbove(allLines, i);
-          if (locadorEncontrado) break;
-        }
-      }
+  function aplicarExtracaoContrato(resultado) {
+    const {dados,avisos,conflitos}=resultado;
+    const campos=['proprietario','telProprietario','titularPix','pixProprietario','inquilino','cpfInquilino','emailInquilino','telInquilino','endereco','dataInicio','dataFim','aluguelBase','condominioBase','valorTaxaAdm','valorTaxaComunicacao'];
+    const monetarios=['aluguelBase','condominioBase','valorTaxaAdm'];
+    for (const id of campos) {
+      const el=document.getElementById(id);
+      if (!el) continue;
+      el.classList.remove('field-ok');
+      if (!idContratoEdicao && !Object.hasOwn(dados,id)) el.value=id==='valorTaxaComunicacao'?'2.99':'';
+      if (!Object.hasOwn(dados,id)) continue;
+      // Preserve dados bancários já cadastrados durante edição. Mudança de beneficiário exige ação manual.
+      if (idContratoEdicao && ['pixProprietario','titularPix'].includes(id)) continue;
+      el.value=monetarios.includes(id)?formatadorStr(Number(dados[id])):dados[id];
+      if (!conflitos.includes(id)) el.classList.add('field-ok');
+      el.addEventListener('input',()=>el.classList.remove('field-ok'),{once:true});
     }
-    if (locadorEncontrado && !document.getElementById('proprietario').value) {
-      flash('proprietario', sanitizePdfSpaces(locadorEncontrado));
-      if (!document.getElementById('titularPix').value) {
-        flash('titularPix', sanitizePdfSpaces(locadorEncontrado));
-      }
+    if (!idContratoEdicao) {
+      for (const id of ['tedBanco','tedAgencia','tedConta','tedCpf']) document.getElementById(id).value='';
+      document.getElementById('tipo_chave_repasse').value='PIX';
+      window.toggleTipoRepasse();
+      document.getElementById('cobraAssinaturaDigital').checked=false;
     }
-
-    var locatarioEncontrado = "";
-    var mLocat1 = page1Text.match(/LOCAT[AÁ]RIO(?:A)?\s*\(?\s*A\s*\)?\s*[:\-–]?\s*([^,;\n]+)/i);
-    if (mLocat1 && isValidPersonName(mLocat1[1])) locatarioEncontrado = cleanName(mLocat1[1]);
-    if (!locatarioEncontrado) {
-      for (var j = 0; j < allLines.length; j++) {
-        if (cleanSearch(allLines[j]).indexOf("assinou como locatario") !== -1) {
-          locatarioEncontrado = findTrueSignerAbove(allLines, j);
-          if (locatarioEncontrado) break;
-        }
-      }
-    }
-    if (locatarioEncontrado && !document.getElementById('inquilino').value) {
-      flash('inquilino', sanitizePdfSpaces(locatarioEncontrado));
-    }
-
-    var addressRaw = extractAddressAfterSituado(page1Text);
-    if (addressRaw && !document.getElementById('endereco').value) {
-      flash('endereco', decodeAddressOnly(sanitizePdfSpaces(addressRaw)));
-    }
-
-    var dateMatches = page1Text.match(/\b\d{2}\/\d{2}\/\d{4}\b/g);
-    if (dateMatches && dateMatches.length >= 2) {
-      if (!document.getElementById('dataInicio').value) flash('dataInicio', toIsoDate(dateMatches[0]));
-      if (!document.getElementById('dataFim').value) flash('dataFim', toIsoDate(dateMatches[1]));
-    }
-
-    if (!document.getElementById('cpfInquilino').value) {
-      var cpfs = page1Text.match(/\b\d{3}\.\d{3}\.\d{3}\-\d{2}\b/g);
-      if (cpfs && cpfs.length >= 2) {
-        flash('cpfInquilino', cpfs[1].replace(/\D/g, ''));
-      } else if (cpfs && cpfs.length === 1) {
-        flash('cpfInquilino', cpfs[0].replace(/\D/g, ''));
-      }
-    }
-
-    if (!document.getElementById('aluguelBase').value) {
-      var mVal = page1Text.match(/R\$\s*([\d\.]+(?:,\d{2})?)/i) || page1Text.match(/(?:aluguel|valor)\s*(?:mensal)?\s*(?:de)?\s*R\$\s*([\d\.]+(?:,\d{2})?)/i);
-      if (mVal && mVal[1]) {
-        var numVal = parseMoedaToFloat(mVal[1]);
-        if (numVal > 0) flash('aluguelBase', formatadorStr(numVal));
-      }
-    }
+    const notas=idContratoEdicao?[...avisos,'Edição: dados bancários existentes foram preservados; confirme-os separadamente.']:avisos;
+    mostrarRevisaoPDF('Confira os dados extraídos antes de salvar.'+(notas.length?'\n• '+notas.join('\n• '):''));
   }
 
+  let leituraContratoPDF=0;
   async function processarContratoPDF(event) {
-    const file = event.target.files[0];
-    if (!file || file.type !== 'application/pdf') return;
-
-    selectedPdfFile = file;
-    document.getElementById('file-name-pill').innerText = `📄 ${file.name}`;
-    document.getElementById('file-name-pill').style.display = 'inline-block';
-
-    const loader = document.getElementById('ai-extract-loader');
-    loader.innerHTML = '⏳ Lendo o arquivo do contrato com inteligência de captura...';
-    loader.style.display = 'block';
-
+    const file=event.target.files[0];
+    if (!file || file.type!=='application/pdf') return;
+    const leitura=++leituraContratoPDF;
+    selectedPdfFile=file;
+    const pill=document.getElementById('file-name-pill');
+    pill.innerText='📄 '+file.name;
+    pill.style.display='inline-block';
+    const loader=document.getElementById('ai-extract-loader');
+    loader.textContent='Lendo o contrato...';
+    loader.style.display='block';
+    mostrarRevisaoPDF('');
+    let pdf;
     try {
-      const arrayBuffer = await file.arrayBuffer();
-      const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+      pdf=await pdfjsLib.getDocument({data:await file.arrayBuffer(),isEvalSupported:false}).promise;
+      if(leitura!==leituraContratoPDF)return;
       await renderPdfThumbnail(pdf);
-
-      var allRawLines = [];
-      var page1RawLines = [];
-
-      for (let p = 1; p <= pdf.numPages; p++) {
-        const page = await pdf.getPage(p);
-        const textContent = await page.getTextContent();
-        for (let i = 0; i < textContent.items.length; i++) {
-          var str = textContent.items[i].str;
-          if (str && str.trim().length > 0) {
-            allRawLines.push(str.trim());
-            if (p === 1) page1RawLines.push(str.trim());
-          }
-        }
+      const paginas=[];
+      for(let p=1;p<=pdf.numPages;p++){
+        const t=await (await pdf.getPage(p)).getTextContent();
+        paginas.push(t.items.map(i=>i.str||'').join(' '));
       }
-
-      var textoInteiro = allRawLines.join(" ");
-
-      var temBlocoMic = /\[\s*M\s*I\s*C\s*_\s*D\s*A\s*D\s*O\s*S\s*\]/i.test(textoInteiro);
-      var usouMicDados = false;
-
-      if (temBlocoMic) {
-        usouMicDados = runMicDadosExtraction(textoInteiro);
-      }
-
-      if (!usouMicDados || !document.getElementById('proprietario').value || !document.getElementById('inquilino').value || !document.getElementById('endereco').value) {
-        runContractExtractionV16(allRawLines, page1RawLines);
-      }
-
-      sincronizarCampos();
-
-    } catch (err) {
+      if(leitura!==leituraContratoPDF)return;
+      aplicarExtracaoContrato(interpretarContratoPDF(paginas));
+    }catch(err){
+      if(leitura!==leituraContratoPDF)return;
       console.error(err);
-      alert('Erro ao processar PDF: O ficheiro pode estar protegido ou corrompido.');
-    } finally {
-      loader.style.display = 'none';
-      loader.innerHTML = '⏳ Lendo o arquivo do contrato...';
+      mostrarRevisaoPDF('Não foi possível ler o arquivo. Confira todos os dados manualmente antes de salvar.');
+    }finally{
+      if(pdf)try{await pdf.destroy()}catch{}
+      if(leitura===leituraContratoPDF)loader.style.display='none';
     }
   }
+
 
 function registrosReajuste(c) {
     return String(c.historico_reajuste || '').split('\n').filter(linha => linha.startsWith('IGPM_V1 '))
@@ -1974,6 +1852,9 @@ function valorNaCompetencia(c, mes, campo) {
       const c = contratosDB.find(x => String(x.id || x._tempId) === String(idReg));
       if (!c) return;
 
+      leituraContratoPDF++; mostrarRevisaoPDF('');
+      document.getElementById('ai-extract-loader').style.display='none';
+      selectedPdfFile=null; document.getElementById('contratoFile').value='';
       idContratoEdicao = idReg;
 
       document.getElementById('proprietario').value = c.proprietario || '';
@@ -2024,6 +1905,8 @@ function valorNaCompetencia(c, mes, campo) {
   }
 
   function cancelarEdicao() {
+      leituraContratoPDF++; mostrarRevisaoPDF('');
+      document.getElementById('ai-extract-loader').style.display='none';
       idContratoEdicao = null;
       document.querySelectorAll('#tab-resumo input, #tab-resumo select, #tab-resumo textarea').forEach(el => { 
           if(!el.readOnly && el.type !== 'file' && el.id !== 'filtro-mes') { el.value = ''; el.classList.remove('field-ok'); } 
@@ -2282,6 +2165,9 @@ function valorNaCompetencia(c, mes, campo) {
   }
 
   async function gravarNovoContrato() {
+    if (document.getElementById('ai-extract-loader').style.display==='block') { alert('Aguarde a leitura do contrato.'); return; }
+    const revisaoPDF=document.getElementById('aviso-revisao-pdf');
+    if(selectedPdfFile && revisaoPDF && !revisaoPDF.hidden && !confirm('Conferiu os dados extraídos, inclusive os avisos, os valores e o beneficiário do repasse?'))return;
     const campoTaxa=document.getElementById('valorTaxaComunicacao'), rawTaxa=campoTaxa.value;
     const taxaComunicacao=Number(rawTaxa);
     if(!/^\d{1,6}(?:\.\d{1,2})?$/.test(rawTaxa)||taxaComunicacao<2.99||taxaComunicacao>999999.99){alert('Informe uma taxa de processamento válida a partir de R$ 2,99.');campoTaxa.focus();return;}
