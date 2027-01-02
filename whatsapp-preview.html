@@ -1,0 +1,127 @@
+<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Preview de card WhatsApp - M&IC</title><style>body{font:16px system-ui,sans-serif;margin:0;background:#f5f4ef;color:#162f29}main{max-width:650px;margin:24px auto;padding:16px}img{display:block;max-width:100%;border:1px solid #cbd5e1;border-radius:8px}p{line-height:1.5}a{color:#162f29}</style></head><body><main><h1>Teste do card de cobrança</h1><p>Dados fictícios. Nenhum envio, cobrança ou pagamento é realizado nesta página.</p><p id="state" role="status">Gerando o card existente…</p><img id="card" alt="Card de cobrança fictícia gerado pelo sistema" hidden><p>Fatura de teste: https://www.asaas.com/i/fatura_ficticia</p></main><script>
+const fmtMoeda=val=>parseFloat(val||0).toLocaleString('pt-BR',{style:'currency',currency:'BRL'});
+async function gerarCartaoWhatsApp(texto) {
+      const resposta = await fetch('/Loga%20marca%20nova.png');
+      if (!resposta.ok) throw Error('Logo indisponível.');
+      const logo = await createImageBitmap(await resposta.blob());
+      try {
+          const canvas = document.createElement('canvas');
+          const ctx = canvas.getContext('2d');
+          const largura = 820, margem = 54, area = largura - margem * 2;
+          const linhas = [];
+          const partes = texto.trim().split(/\r?\n/);
+          const bemVindo=partes.findIndex(linha=>/^Olá(?:[!,]|$)/i.test(linha.trim()));
+          if (bemVindo>=0) partes[bemVindo]=partes[bemVindo].replace(/^Olá/i,saudacaoWhatsApp().slice(0,-1));
+          else partes.splice(1,0,'',saudacaoWhatsApp());
+          const cobranca = partes[0]?.trim() === '*COBRANÇA DE ALUGUEL*';
+          if (cobranca) {
+              const acesso = partes.findIndex(parte => parte.trim().endsWith('*ACESSE A FATURA PARA PAGAR*'));
+              if (acesso >= 0) {
+                  const temEndereco = /^https?:\/\//i.test(partes[acesso+1]?.trim() || '');
+                  const temEspaco = acesso > 0 && !partes[acesso-1].trim();
+                  partes.splice(acesso - Number(temEspaco),1 + Number(temEndereco) + Number(temEspaco));
+              }
+          }
+          const pendencia = cobranca ? partes.findIndex(parte => /PENDÊNCIA\s*[-–—]\s*CONTAS DE CONSUMO/i.test(parte)) : -1;
+          const recuoPendencia = 25, espacoPendencia = 22;
+          for (const [i, parte] of partes.entries()) {
+              const limpa = parte.replace(/\*([^*\n]+)\*/g, '$1').trim();
+              const destaque = limpa && (i === 0 || /^💰|^✅|^TOTAL |^Demonstrativo$/i.test(limpa));
+              const blocoPendencia = pendencia >= 0 && i >= pendencia;
+              const tituloPendencia = blocoPendencia && i === pendencia;
+              const tamanho = tituloPendencia ? 35 : blocoPendencia ? 31 : i === 0 ? 40 : 29;
+              const larguraLinha = blocoPendencia ? area - 2 * recuoPendencia : area;
+              const fonte = (destaque || tituloPendencia ? 'bold ' : '') + tamanho + 'px Arial,sans-serif';
+              ctx.font = fonte;
+              let linha = '';
+              const altura = limpa ? tamanho + 13 : 22;
+              for (const palavra of limpa.split(/\s+/)) {
+                  const candidata = linha ? linha + ' ' + palavra : palavra;
+                  if (ctx.measureText(candidata).width <= larguraLinha) { linha = candidata; continue; }
+                  if (linha) linhas.push({texto:linha, fonte, altura, destaque, blocoPendencia, tituloPendencia});
+                  linha = '';
+                  for (const letra of palavra) {
+                      if (ctx.measureText(linha + letra).width > larguraLinha && linha) {
+                          linhas.push({texto:linha, fonte, altura, destaque, blocoPendencia, tituloPendencia});
+                          linha = '';
+                      }
+                      linha += letra;
+                  }
+              }
+              linhas.push({texto:linha, fonte, altura, destaque, blocoPendencia, tituloPendencia});
+          }
+          canvas.width = largura;
+          const alturaPendencia = linhas.reduce((n,l)=>n+(l.blocoPendencia?l.altura:0),0);
+          const alturaTituloPendencia = linhas.reduce((n,l)=>n+(l.tituloPendencia?l.altura:0),0);
+          const separacaoPendencia = 2 * espacoPendencia;
+          canvas.height = 224 + linhas.reduce((n,l)=>n+l.altura,0) + margem
+              + (alturaPendencia ? 2 * espacoPendencia + separacaoPendencia : 0);
+          ctx.fillStyle = '#fffdf8';
+          ctx.fillRect(0,0,canvas.width,canvas.height);
+          ctx.fillStyle = '#17191c';
+          ctx.fillRect(0,0,largura,176);
+          const escala = Math.min(260/logo.width, 134/logo.height);
+          const w = logo.width*escala, h = logo.height*escala;
+          ctx.drawImage(logo,(largura-w)/2,(176-h)/2,w,h);
+          ctx.fillStyle = '#c69b36';
+          ctx.fillRect(0,176,largura,6);
+          let y = 224;
+          ctx.textBaseline = 'top';
+          let faixaDesenhada = false;
+          let corpoPendenciaIniciado = false;
+          for (const linha of linhas) {
+              if (linha.blocoPendencia && !faixaDesenhada) {
+                  const alturaFaixa = alturaPendencia + 2 * espacoPendencia + separacaoPendencia;
+                  ctx.fillStyle = '#fff0e9';
+                  ctx.fillRect(margem,y,area,alturaFaixa);
+                  ctx.strokeStyle = '#992d20';
+                  ctx.lineWidth = 3;
+                  ctx.strokeRect(margem,y,area,alturaFaixa);
+                  ctx.fillStyle = '#992d20';
+                  ctx.fillRect(margem,y,area,alturaTituloPendencia+2*espacoPendencia);
+                  y += espacoPendencia;
+                  faixaDesenhada = true;
+              }
+              if (linha.blocoPendencia && !linha.tituloPendencia && !corpoPendenciaIniciado) {
+                  y += separacaoPendencia;
+                  corpoPendenciaIniciado = true;
+              }
+              ctx.font = linha.fonte;
+              ctx.fillStyle = linha.tituloPendencia ? '#ffffff' : linha.blocoPendencia ? '#491d18' : linha.destaque ? '#162f29' : '#20242b';
+              ctx.fillText(linha.texto,margem+(linha.blocoPendencia ? recuoPendencia : 0),y);
+              y += linha.altura;
+          }
+          return await new Promise((resolve,reject)=>canvas.toBlob(
+              blob=>blob ? resolve(blob) : reject(Error('Falha ao gerar o cartão.')),'image/png'));
+      } finally {
+          logo.close();
+      }
+  }
+function saudacaoWhatsApp(agora=new Date()) {
+      const hora=Number(new Intl.DateTimeFormat('pt-BR',{timeZone:'America/Sao_Paulo',hour:'2-digit',hourCycle:'h23'}).format(agora));
+      if (hora<5 || hora>=18) return 'Boa noite!';
+      return hora<12 ? 'Bom dia!' : 'Boa tarde!';
+  }
+function formatarMesAno(mesRef) { if(!mesRef) return ''; const meses = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"]; const [ano, mes] = mesRef.split('-'); return `${meses[parseInt(mes)-1]} de ${ano}`; }
+function mensagemCobrancaWhatsApp(recibo, mesRef, link, nomeAlternativo) {
+      const texto = [
+          '*COBRANÇA DE ALUGUEL*',
+          '',
+          'Olá, *' + (recibo.nome || nomeAlternativo || 'inquilino(a)') + '*!',
+          'Segue o demonstrativo da sua locação.',
+          '',
+          '📅 *Referência:* ' + formatarMesAno(mesRef),
+          '*Vencimento: ' + recibo.vencimento.split('-').reverse().join('/') + '*',
+          '',
+          '*COMPOSIÇÃO DA COBRANÇA*'
+      ];
+      for (const [descricao, valor] of recibo.linhas || []) texto.push('• ' + descricao + ': ' + valor);
+      if (recibo.descricao) texto.push(recibo.descricao);
+      if (recibo.semRecibo || (!(recibo.linhas || []).length && !recibo.descricao))
+          texto.push('Consulte o detalhamento na fatura oficial.');
+      if (!recibo.semRecibo) texto.push('', '💰 *TOTAL A PAGAR: ' + fmtMoeda(recibo.valor) + '*');
+      texto.push('', '🔗 *ACESSE A FATURA PARA PAGAR*', link, '', 'Em caso de dúvida, fale conosco por aqui.', '*M&IC Corretores de Imóveis*');
+      return texto.join('\n');
+  }
+(async()=>{try{const r={nome:'Pessoa Fictícia — TESTE',vencimento:'2027-01-08',valor:1424.75,linhas:[['Aluguel','R$ 1.000,00'],['Condomínio','R$ 421,76'],['Tarifa bancária','R$ 2,99']]};const b=await gerarCartaoWhatsApp(mensagemCobrancaWhatsApp(r,'2027-01','https://www.asaas.com/i/fatura_ficticia'));const el=document.getElementById('card');el.src=URL.createObjectURL(b);el.hidden=false;document.getElementById('state').textContent='Card original renderizado. Simulação sem envio.';}catch(e){document.getElementById('state').textContent=e.message;}})();
+</script></body></html>
