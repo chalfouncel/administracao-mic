@@ -278,6 +278,27 @@ async function waHandler(req,res){
    return res.status(200).json({avaliadas});
   }
   const user=await waUser(req);
+  if(action==='teste_layout'){
+   if(process.env.VERCEL_ENV!=='production'||process.env.WHATSAPP_LAYOUT_TEST_ENABLED!=='true'||user.email.toLowerCase()!=='chalfouncorretor@gmail.com'||WA_LIVE()||!WA_CFG())WA_FAIL(403,'Teste exclusivo do Mario; envio geral deve estar desativado.');
+   const nome='Mario — TESTE FICTICIO',imovel='Imovel ficticio — NAO PAGAR',mes='janeiro de 2027',dia='08/01/2027',valor='R$ 1.424,75',data='02/01/2027 15:00',doc='Nao emitido (simulacao)',det='Aluguel R$ 1.000,00; condominio R$ 421,76; tarifa R$ 2,99';
+   const fixtures={
+    cobranca_detalhada_locacao_v2:[[nome,imovel,mes,dia,det,valor],true,true],
+    cobranca_vencimento_locacao_v2:[[nome,imovel,mes,dia,valor],false,true],
+    pagamento_confirmado_locacao_v2:[[nome,imovel,mes,valor,data],true,false],
+    repasse_confirmado_locacao_v2:[[nome,imovel,mes,'Aluguel R$ 1.000,00; administracao - R$ 100,00; processamento - R$ 2,99','R$ 897,01',data,doc],true,false],
+    repasse_condominio_pago_locacao_v2:[[nome,imovel,mes,'Aluguel R$ 1.000,00; condominio R$ 421,76; administracao - R$ 100,00; processamento - R$ 2,99','R$ 421,76','R$ 897,01',data,doc,doc],true,false],
+    prestacao_sem_repasse_locacao_v2:[[nome,imovel,mes,'Saldo R$ 0,00; demonstrativo ficticio',doc],true,false],
+    condominio_pix_confirmado_locacao:[[nome,imovel,mes,'R$ 421,76',data,doc],false,false],
+    pendencia_contas_consumo_locacao:[[nome,imovel],false,false]
+   };
+   const spec=Object.hasOwn(fixtures,b.template)?fixtures[b.template]:null;
+   if(!spec)WA_FAIL(400,'Modelo de teste invalido.');
+   const [parameters,image,button]=spec;
+   if(image&&(typeof b.card!=='string'||!/^data:image\/(png|jpeg);base64,[A-Za-z0-9+/]+={0,2}$/.test(b.card)||b.card.length>2800000))WA_FAIL(400,'Card de teste invalido.');
+   const r=await fetch(WA_ENDPOINT+'/api/send',{method:'POST',headers:{'Content-Type':'application/json','x-internal-key':process.env.MIC_MENSAGENS_KEY,'x-idempotency-key':'locacao-layout-mario-20270102-v1-'+b.template},body:JSON.stringify({sender:'mic',to:'5521982895043',templateName:b.template,parameters,...(image?{imageDataUrl:b.card}:{}),...(button?{buttonSuffix:'MIC-TESTE-NAO-PAGAR'}:{})}),signal:AbortSignal.timeout(45000),redirect:'error'});
+   const x=await r.json().catch(()=>null);
+   return res.status(r.status).json({ok:r.ok&&x?.ok===true,duplicate:x?.duplicate===true,messageId:x?.messageId||null,estimatedCostBrl:x?.estimatedCostBrl??null,error:x?.code||null});
+  }
   if(action==='status')return res.status(200).json({enabled:WA_LIVE()&&WA_CFG(),automatic:WA_AUTO(),templates:WA_TEMPLATES});
   if(process.env.VERCEL_ENV==='preview')WA_FAIL(403,'Preview isolado: use apenas a simulacao de card; nenhum dado real sera alterado.');
   const c=await waContract(b.contrato,user.email);
@@ -309,3 +330,4 @@ async function waHandler(req,res){
 }
 // exports for offline tests (also used by Vercel default handler).
 export {waDraft,waCandidates,waSettings,waPhone,waHandler,WA_LIVE,WA_AUTO,waPrepare,waCancelDraft,waEnqueueEmission,waProcessEmission,waArchiveCard};
+
