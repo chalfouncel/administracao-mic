@@ -1,4 +1,4 @@
-<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Preview de card WhatsApp - M&IC</title><style>body{font:16px system-ui,sans-serif;margin:0;background:#f5f4ef;color:#162f29}main{max-width:650px;margin:24px auto;padding:16px}img{display:block;max-width:100%;border:1px solid #cbd5e1;border-radius:8px}p{line-height:1.5}a{color:#162f29}</style></head><body><main><h1>Teste do card de cobrança</h1><p>Dados fictícios. Nenhum envio, cobrança ou pagamento é realizado nesta página.</p><p id="state" role="status">Gerando o card existente…</p><img id="card" alt="Card de cobrança fictícia gerado pelo sistema" hidden><p>Fatura de teste: https://www.asaas.com/i/fatura_ficticia</p></main><script>
+<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Preview de card WhatsApp - M&IC</title><style>body{font:16px system-ui,sans-serif;margin:0;background:#f5f4ef;color:#162f29}main{max-width:650px;margin:24px auto;padding:16px}img{display:block;max-width:100%;border:1px solid #cbd5e1;border-radius:8px}p{line-height:1.5}a{color:#162f29}</style></head><body><main><h1>Teste do card de cobrança</h1><p>Dados fictícios. Nenhuma cobrança ou pagamento é realizado. O teste de WhatsApp é restrito ao Mario autenticado.</p><div id="tests" hidden><h2>Testes de layout</h2><p>O único destinatário é o celular do Mario. Não utilizar os links fictícios.</p><div id="buttons"></div><pre id="log" style="white-space:pre-wrap"></pre></div><p id="state" role="status">Gerando o card existente…</p><img id="card" alt="Card de cobrança fictícia gerado pelo sistema" hidden><p>Fatura de teste: https://www.asaas.com/i/fatura_ficticia</p></main><script>
 const fmtMoeda=val=>parseFloat(val||0).toLocaleString('pt-BR',{style:'currency',currency:'BRL'});
 async function gerarCartaoWhatsApp(texto) {
       const resposta = await fetch('/Loga%20marca%20nova.png');
@@ -124,4 +124,27 @@ function mensagemCobrancaWhatsApp(recibo, mesRef, link, nomeAlternativo) {
       return texto.join('\n');
   }
 (async()=>{try{const r={nome:'Pessoa Fictícia — TESTE',vencimento:'2027-01-08',valor:1424.75,linhas:[['Aluguel','R$ 1.000,00'],['Condomínio','R$ 421,76'],['Tarifa bancária','R$ 2,99']]};const b=await gerarCartaoWhatsApp(mensagemCobrancaWhatsApp(r,'2027-01','https://www.asaas.com/i/fatura_ficticia'));const el=document.getElementById('card');el.src=URL.createObjectURL(b);el.hidden=false;document.getElementById('state').textContent='Card original renderizado. Simulação sem envio.';}catch(e){document.getElementById('state').textContent=e.message;}})();
+
+const fixtures={
+ cobranca_detalhada_locacao_v2:()=>mensagemCobrancaWhatsApp({nome:'Mario — TESTE FICTÍCIO',vencimento:'2027-01-08',valor:1424.75,linhas:[['Aluguel','R$ 1.000,00'],['Condomínio','R$ 421,76'],['Tarifa bancária','R$ 2,99']]},'2027-01','https://www.asaas.com/i/MIC-TESTE-NAO-PAGAR'),
+ cobranca_vencimento_locacao_v2:null,
+ pagamento_confirmado_locacao_v2:()=>['*PAGAMENTO CONFIRMADO*','','Olá, *Mario — TESTE FICTÍCIO*!','Referência: janeiro de 2027','Imóvel fictício — NÃO PAGAR','','*VALOR RECEBIDO: R$ 1.424,75*','Pagamento identificado em 02/01/2027 15:00','Simulação — nenhum pagamento efetuado.','*M&IC Corretores de Imóveis*'].join('\n'),
+ repasse_confirmado_locacao_v2:()=>['*DEMONSTRATIVO DE REPASSE*','','Olá, *Mario — TESTE FICTÍCIO*!','Referência: janeiro de 2027','Imóvel fictício','','Repasse confirmado (simulação)','','*TOTAL REPASSADO: R$ 897,01*','','*OBSERVAÇÕES*','• Aluguel: R$ 1.000,00','• Taxa de administração: - R$ 100,00','• Taxa de processamento e comunicação: - R$ 2,99','Nenhuma transferência efetuada.','*M&IC Corretores de Imóveis*'].join('\n'),
+ repasse_condominio_pago_locacao_v2:()=>['*DEMONSTRATIVO DE REPASSE*','','Olá, *Mario — TESTE FICTÍCIO*!','Referência: janeiro de 2027','Imóvel fictício','','*TOTAL REPASSADO: R$ 897,01*','*OBSERVAÇÕES*','• Aluguel: R$ 1.000,00','• Condomínio pago: R$ 421,76','• Taxa de administração: - R$ 100,00','• Taxa de processamento e comunicação: - R$ 2,99','Comprovantes não emitidos — simulação.','*M&IC Corretores de Imóveis*'].join('\n'),
+ prestacao_sem_repasse_locacao_v2:()=>['*PRESTAÇÃO DE CONTAS*','','Olá, *Mario — TESTE FICTÍCIO*!','Referência: janeiro de 2027','Imóvel fictício','','*SALDO LÍQUIDO: R$ 0,00*','Nenhum repasse nesta competência.','Simulação','*M&IC Corretores de Imóveis*'].join('\n'),
+ condominio_pix_confirmado_locacao:null,
+ pendencia_contas_consumo_locacao:null
+};
+let session;try{session=JSON.parse(localStorage.getItem('mic_auth_session'))}catch{}
+if(location.hostname==='adm.miccorretores.com.br'&&session?.access_token){
+ document.getElementById('tests').hidden=false;
+ for(const [name,renderer] of Object.entries(fixtures)){
+  const button=document.createElement('button');button.textContent='Enviar teste: '+name;button.style='display:block;margin:8px 0;padding:8px';document.getElementById('buttons').append(button);
+  button.onclick=async()=>{button.disabled=true;const log=document.getElementById('log');log.textContent+='\n'+name+' — Enviando...';try{
+   let card;if(renderer){const blob=await gerarCartaoWhatsApp(renderer());card=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=reject;r.readAsDataURL(blob)});}
+   const response=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+session.access_token},body:JSON.stringify({acao:'mic_whatsapp',operacao:'teste_layout',template:name,card})});
+   const result=await response.json();log.textContent+=' '+response.status+' '+(result.ok?'Aceito pela central'+(result.duplicate?' (duplicado)':'')+' '+(result.messageId||''):result.error||'Falha');
+  }catch(e){log.textContent+=' Indeterminado. Não reenviar automaticamente.';}};
+ }
+}
 </script></body></html>
